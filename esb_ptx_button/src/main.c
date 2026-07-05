@@ -1,0 +1,337 @@
+/*
+ * Copyright (c) 2018 Nordic Semiconductor ASA
+ *
+ * SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
+ */
+#include <zephyr/drivers/clock_control.h>
+#include <zephyr/drivers/clock_control/nrf_clock_control.h>
+#if defined(NRF54L15_XXAA)
+#include <hal/nrf_clock.h>
+#endif /* defined(NRF54L15_XXAA) */
+#include <zephyr/drivers/gpio.h>
+#include <zephyr/irq.h>
+#include <zephyr/logging/log.h>
+#include <nrf.h>
+#include <hal/nrf_gpio.h>
+#include <esb.h>
+#include <zephyr/device.h>
+#include <zephyr/devicetree.h>
+#include <zephyr/kernel.h>
+#include <zephyr/types.h>
+#include <dk_buttons_and_leds.h>
+#if defined(CONFIG_CLOCK_CONTROL_NRF2)
+#include <hal/nrf_lrcconf.h>
+#endif
+
+// Include GRTC
+#include <nrfx_grtc.h>
+
+uint64_t send_time = 0;
+uint64_t interval = 500; // Interval in microseconds for sending packets
+
+// Array to save timestamp values to avoid LOG as a bottleneck
+
+LOG_MODULE_REGISTER(esb_ptx, CONFIG_ESB_PTX_APP_LOG_LEVEL);
+
+static bool ready = true;
+static struct esb_payload rx_payload;
+static struct esb_payload tx_payload = ESB_CREATE_PAYLOAD(0,
+	0x01, 0x00, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08);
+// static struct esb_payload tx_payload = ESB_CREATE_PAYLOAD(0, 0x00); // Small packet
+
+#define _RADIO_SHORTS_COMMON                                                   \
+	(RADIO_SHORTS_READY_START_Msk | RADIO_SHORTS_END_DISABLE_Msk |         \
+	 RADIO_SHORTS_ADDRESS_RSSISTART_Msk |                                  \
+	 RADIO_SHORTS_DISABLED_RSSISTOP_Msk)
+
+void event_handler(struct esb_evt const *event)
+{
+	ready = true;
+	switch (event->evt_id) {
+	case ESB_EVENT_TX_SUCCESS:
+		// LOG_DBG("TX SUCCESS EVENT");
+		// printk("Packet with value 0x%02x, current time: %lld ms\n", tx_payload.data[0], k_uptime_get());
+		// printk("TX payload.data: 0x%02x, 0x%02x, 0x%02x, 0x%02x, "
+		//        "0x%02x, 0x%02x, 0x%02x, 0x%02x\n",
+		//        tx_payload.data[0], tx_payload.data[1],
+		//        tx_payload.data[2], tx_payload.data[3],
+		//        tx_payload.data[4], tx_payload.data[5],
+		//        tx_payload.data[6], tx_payload.data[7]);
+		// uint64_t current_time = 0;
+		// nrfx_grtc_syscounter_get(&current_time);
+		// if (current_time - send_time >= 220) { // Log if we see a significant delay. Tested, never saw this delay occur.
+		// 	printk("Hit delay in TX_SUCCESS, current time: %lld us, send time: %lld us\n", current_time, send_time);
+		// }
+		// printk("Current time IN TX_SUCCESS: %llu us\n", current_time - send_time);
+		// printk("TX success\n");
+		break;
+	case ESB_EVENT_TX_FAILED:
+		// LOG_DBG("TX FAILED EVENT");
+		// nrfx_grtc_syscounter_get(&current_time);
+		// printk("Current time IN TX_FAILED: %llu us\n", current_time - send_time);
+		// printk("TX failed\n");
+		break;
+	case ESB_EVENT_RX_RECEIVED:
+		while (esb_read_rx_payload(&rx_payload) == 0) {
+			// LOG_DBG("Packet received, len %d : "
+			// 	"0x%02x, 0x%02x, 0x%02x, 0x%02x, "
+			// 	"0x%02x, 0x%02x, 0x%02x, 0x%02x",
+			// 	rx_payload.length, rx_payload.data[0],
+			// 	rx_payload.data[1], rx_payload.data[2],
+			// 	rx_payload.data[3], rx_payload.data[4],
+			// 	rx_payload.data[5], rx_payload.data[6],
+			// 	rx_payload.data[7]);
+		}
+		break;
+	}
+}
+
+#if defined(CONFIG_CLOCK_CONTROL_NRF)
+int clocks_start(void)
+{
+	int err;
+	int res;
+	struct onoff_manager *clk_mgr;
+	struct onoff_client clk_cli;
+
+	clk_mgr = z_nrf_clock_control_get_onoff(CLOCK_CONTROL_NRF_SUBSYS_HF);
+	if (!clk_mgr) {
+		LOG_ERR("Unable to get the Clock manager");
+		return -ENXIO;
+	}
+
+	sys_notify_init_spinwait(&clk_cli.notify);
+
+	err = onoff_request(clk_mgr, &clk_cli);
+	if (err < 0) {
+		LOG_ERR("Clock request failed: %d", err);
+		return err;
+	}
+
+	do {
+		err = sys_notify_fetch_result(&clk_cli.notify, &res);
+		if (!err && res) {
+			LOG_ERR("Clock could not be started: %d", res);
+			return res;
+		}
+	} while (err);
+
+#if defined(NRF54L15_XXAA)
+	/* MLTPAN-20 */
+	nrf_clock_task_trigger(NRF_CLOCK, NRF_CLOCK_TASK_PLLSTART);
+#endif /* defined(NRF54L15_XXAA) */
+
+	LOG_DBG("HF clock started");
+	return 0;
+}
+
+#elif defined(CONFIG_CLOCK_CONTROL_NRF2)
+
+int clocks_start(void)
+{
+	int err;
+	int res;
+	const struct device *radio_clk_dev =
+		DEVICE_DT_GET_OR_NULL(DT_CLOCKS_CTLR(DT_NODELABEL(radio)));
+	struct onoff_client radio_cli;
+
+	/** Keep radio domain powered all the time to reduce latency. */
+	nrf_lrcconf_poweron_force_set(NRF_LRCCONF010, NRF_LRCCONF_POWER_DOMAIN_1, true);
+
+	sys_notify_init_spinwait(&radio_cli.notify);
+
+	err = nrf_clock_control_request(radio_clk_dev, NULL, &radio_cli);
+
+	do {
+		err = sys_notify_fetch_result(&radio_cli.notify, &res);
+		if (!err && res) {
+			LOG_ERR("Clock could not be started: %d", res);
+			return res;
+		}
+	} while (err == -EAGAIN);
+
+	nrf_lrcconf_clock_always_run_force_set(NRF_LRCCONF000, 0, true);
+	nrf_lrcconf_task_trigger(NRF_LRCCONF000, NRF_LRCCONF_TASK_CLKSTART_0);
+
+	LOG_DBG("HF clock started");
+	return 0;
+}
+
+#else
+BUILD_ASSERT(false, "No Clock Control driver");
+#endif /* defined(CONFIG_CLOCK_CONTROL_NRF2) */
+
+int esb_initialize(void)
+{
+	int err;
+	/* These are arbitrary default addresses. In end user products
+	 * different addresses should be used for each set of devices.
+	 */
+	uint8_t base_addr_0[4] = {0xE7, 0xE7, 0xE7, 0xE7};
+	uint8_t base_addr_1[4] = {0xC2, 0xC2, 0xC2, 0xC2};
+	uint8_t addr_prefix[8] = {0xE7, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8};
+
+	struct esb_config config = ESB_DEFAULT_CONFIG;
+
+	config.protocol = ESB_PROTOCOL_ESB_DPL;
+	config.retransmit_delay = 600;
+	config.retransmit_count = 1;
+	config.bitrate = ESB_BITRATE_2MBPS;
+	config.event_handler = event_handler;
+	config.mode = ESB_MODE_PTX;
+	config.selective_auto_ack = true;
+	if (IS_ENABLED(CONFIG_ESB_FAST_SWITCHING)) {
+		config.use_fast_ramp_up = true;
+	}
+	config.use_fast_ramp_up = true; // Testing setting this true regardless
+
+	// Increase radio power to +8
+	config.tx_output_power = 8;
+
+	err = esb_init(&config);
+
+	if (err) {
+		return err;
+	}
+
+	err = esb_set_base_address_0(base_addr_0);
+	if (err) {
+		return err;
+	}
+
+	err = esb_set_base_address_1(base_addr_1);
+	if (err) {
+		return err;
+	}
+
+	err = esb_set_prefixes(addr_prefix, ARRAY_SIZE(addr_prefix));
+	if (err) {
+		return err;
+	}
+
+	return 0;
+}
+
+static void leds_update(uint8_t value)
+{
+	uint32_t leds_mask =
+		(!(value % 8 > 0 && value % 8 <= 4) ? DK_LED1_MSK : 0) |
+		(!(value % 8 > 1 && value % 8 <= 5) ? DK_LED2_MSK : 0) |
+		(!(value % 8 > 2 && value % 8 <= 6) ? DK_LED3_MSK : 0) |
+		(!(value % 8 > 3) ? DK_LED4_MSK : 0);
+
+	dk_set_leds(leds_mask);
+}
+
+int main(void)
+{
+	int err;
+
+	printk("Started, current time: %lld ms\n", k_uptime_get());
+
+	LOG_INF("Enhanced ShockBurst ptx sample");
+
+	err = clocks_start();
+	if (err) {
+		return 0;
+	}
+
+	// Initialize buttons
+	nrf_gpio_port_pin_input_set(NRF_P0, 0, NRF_GPIO_PIN_NOPULL);
+	nrf_gpio_port_pin_input_set(NRF_P0, 1, NRF_GPIO_PIN_NOPULL);
+	nrf_gpio_port_pin_input_set(NRF_P0, 2, NRF_GPIO_PIN_NOPULL);
+	nrf_gpio_port_pin_input_set(NRF_P0, 4, NRF_GPIO_PIN_NOPULL);
+
+	// err = dk_leds_init();
+	// if (err) {
+	// 	LOG_ERR("LEDs initialization failed, err %d", err);
+	// 	return 0;
+	// }
+
+	err = esb_initialize();
+	if (err) {
+		LOG_ERR("ESB initialization failed, err %d", err);
+		return 0;
+	}
+
+	// Set pipeline
+	esb_set_base_address_0((uint8_t[]){0xE7, 0xE7, 0xE7, 0xE7}); // Pipe 0
+	esb_set_base_address_1((uint8_t[]){0xC2, 0xC2, 0xC2, 0xC2}); // Pipe 1
+	esb_set_prefixes((uint8_t[]){0xE7, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8}, 8);
+
+	LOG_INF("Initialization complete");
+	LOG_INF("Sending test packet");
+
+	uint64_t last_time = 0, current_time = 0;
+	nrfx_grtc_syscounter_get(&last_time);
+	
+	// Modify behavior based on pipe
+	bool pipe_0 = false; // Set to true for pipe 0, false for pipe 1
+
+	// Subtract the sleep time to get the correct timestamp for the first packet. Offset by 250 for pipe 0, 500 for pipe 1
+	if (pipe_0) {
+		last_time -= interval; // Offset by interval for pipe 0
+		tx_payload.pipe = 0; // Pipe 0
+	} else {
+		last_time -= interval / 2; // Offset by half interval for pipe 1
+		tx_payload.pipe = 1; // Pipe 1
+	}
+
+	tx_payload.noack = true;
+	uint8_t last_button_state = 0;
+	while (1) {
+		nrfx_grtc_syscounter_get(&current_time);
+		if (ready && (current_time - last_time >= interval)) { // Loop every `interval` us
+		// Testing looping every time we send the TX - i.e. when ready
+		// if (ready) {
+			ready = false;
+			
+			// bool button_pressed = !nrf_gpio_port_pin_read(NRF_P0, 0);
+
+			// Benchmark polling times
+			// uint64_t poll_start = 0, poll_end = 0;
+			// nrfx_grtc_syscounter_get(&poll_start);
+			// Create a bitmask with all four button states in the first byte of the payload
+			uint8_t button_state = 0;
+			button_state |= (nrf_gpio_port_pin_read(NRF_P0, 0)) << 0; // Button 1 state in bit 0
+			button_state |= (nrf_gpio_port_pin_read(NRF_P0, 1)) << 1; // Button 2 state in bit 1
+			button_state |= (nrf_gpio_port_pin_read(NRF_P0, 2)) << 2; // Button 3 state in bit 2
+			button_state |= (nrf_gpio_port_pin_read(NRF_P0, 4)) << 3; // Button 4 state in bit 3
+			tx_payload.data[0] = button_state;
+			// nrfx_grtc_syscounter_get(&poll_end);
+			
+			// Button test: Set the first byte of the payload to the button values (0x00 or 0x01).
+			tx_payload.data[0] = button_state;
+			// printk("Polling buttons took %llu us, button state: 0x%02x\n", poll_end - poll_start, button_state);
+
+			esb_flush_tx();
+			// // leds_update(tx_payload.data[1]);
+
+			// Set pipe
+			// tx_payload.pipe = 0; // Pipe 0
+			// tx_payload.pipe = 1; // Pipe 1
+			err = esb_write_payload(&tx_payload);
+			// nrfx_grtc_syscounter_get(&send_time);
+
+			// if (err) {
+			// 	// LOG_ERR("Payload write failed, err %d", err);
+			// }
+
+			// Benchmark: Increment the first byte of the payload for each packet sent.
+			// tx_payload.data[0] = (tx_payload.data[0] + 1) % 256;
+
+			// Print button inputs and current time
+			if (button_state != last_button_state) {
+				printk("Button state changed: 0x%02x, current time: %lld ms\n", button_state, k_uptime_get());
+				last_button_state = button_state;
+			}
+			// printk("Button state: 0x%02x, current time: %lld ms\n", button_state, k_uptime_get());
+			// if (current_time - last_time >= 252) { // Log if we see a significant delay. Tested, never saw this delay occur.
+			// 	printk("Hit delay, current time: %lld us, last time: %lld us\n", current_time, last_time);
+			// }
+
+			last_time += interval; // Increment last_time by the interval to maintain consistent timing
+		}
+		// k_sleep(K_USEC(750));
+	}
+}
