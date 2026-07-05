@@ -1,0 +1,7 @@
+{
+    "cmake.sourceDirectory": "C:/Users/jonat/PresToeWirelessContact/esb_prx_button",
+    "nrf-connect.applications": [
+        "${workspaceFolder}\\esb_prx_button",
+        "${workspaceFolder}\\esb_ptx_button"
+    ]
+}
