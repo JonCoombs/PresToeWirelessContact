@@ -27,7 +27,10 @@
 #include <nrfx_grtc.h>
 
 uint64_t send_time = 0;
-uint64_t interval = 500; // Interval in microseconds for sending packets
+uint64_t interval = 500, last_time = 0; // Interval in microseconds for sending packets, last time for synchronization
+
+bool subtract_offset = false; // Flag to determine whether to subtract the offset from the send time
+bool pipe_0 = false; // Flag to determine whether to use pipe 0 or pipe 1 for sending packets
 
 // Array to save timestamp values to avoid LOG as a bottleneck
 
@@ -73,14 +76,23 @@ void event_handler(struct esb_evt const *event)
 		break;
 	case ESB_EVENT_RX_RECEIVED:
 		while (esb_read_rx_payload(&rx_payload) == 0) {
-			// LOG_DBG("Packet received, len %d : "
-			// 	"0x%02x, 0x%02x, 0x%02x, 0x%02x, "
-			// 	"0x%02x, 0x%02x, 0x%02x, 0x%02x",
-			// 	rx_payload.length, rx_payload.data[0],
-			// 	rx_payload.data[1], rx_payload.data[2],
-			// 	rx_payload.data[3], rx_payload.data[4],
-			// 	rx_payload.data[5], rx_payload.data[6],
-			// 	rx_payload.data[7]);
+			// Received an ACK payload, check for offset flag in the first byte
+			if (rx_payload.data[0] == 0xFF) {
+				uint64_t temp_offset = 0;
+				// Read the next 4 bytes of the payload into temp_offset
+				temp_offset = (uint64_t)rx_payload.data[1] << 24 |
+						 (uint64_t)rx_payload.data[2] << 16 |
+						 (uint64_t)rx_payload.data[3] << 8 |
+						 (uint64_t)rx_payload.data[4];
+			
+				// Set last_time to current time + received offset
+				uint64_t current_time = 0;
+				nrfx_grtc_syscounter_get(&current_time);
+				last_time = current_time + temp_offset;
+
+				// Turn on no-ACK, synchronization is complete
+				tx_payload.noack = true;
+			}
 		}
 		break;
 	}
@@ -242,12 +254,6 @@ int main(void)
 	nrf_gpio_port_pin_input_set(NRF_P0, 2, NRF_GPIO_PIN_NOPULL);
 	nrf_gpio_port_pin_input_set(NRF_P0, 4, NRF_GPIO_PIN_NOPULL);
 
-	// err = dk_leds_init();
-	// if (err) {
-	// 	LOG_ERR("LEDs initialization failed, err %d", err);
-	// 	return 0;
-	// }
-
 	err = esb_initialize();
 	if (err) {
 		LOG_ERR("ESB initialization failed, err %d", err);
@@ -262,35 +268,28 @@ int main(void)
 	LOG_INF("Initialization complete");
 	LOG_INF("Sending test packet");
 
-	uint64_t last_time = 0, current_time = 0;
+	uint64_t current_time = 0;
 	nrfx_grtc_syscounter_get(&last_time);
-	
-	// Modify behavior based on pipe
-	bool pipe_0 = false; // Set to true for pipe 0, false for pipe 1
 
 	// Subtract the sleep time to get the correct timestamp for the first packet. Offset by 250 for pipe 0, 500 for pipe 1
 	if (pipe_0) {
-		last_time -= interval; // Offset by interval for pipe 0
+		// last_time -= interval; // Offset by interval for pipe 0. Works with single power source
 		tx_payload.pipe = 0; // Pipe 0
 	} else {
-		last_time -= interval / 2; // Offset by half interval for pipe 1
+		// last_time -= interval / 2; // Offset by half interval for pipe 1. Works with single power source
 		tx_payload.pipe = 1; // Pipe 1
 	}
 
-	tx_payload.noack = true;
+	tx_payload.noack = false; // Set to false before synchronization, so we can receive the ACK payload with the offset
 	uint8_t last_button_state = 0;
+
 	while (1) {
 		nrfx_grtc_syscounter_get(&current_time);
-		if (ready && (current_time - last_time >= interval)) { // Loop every `interval` us
-		// Testing looping every time we send the TX - i.e. when ready
-		// if (ready) {
+		if (ready && (current_time - last_time >= interval)) { // Loop every `interval` us based on an internal clock
 			ready = false;
 			
 			// bool button_pressed = !nrf_gpio_port_pin_read(NRF_P0, 0);
 
-			// Benchmark polling times
-			// uint64_t poll_start = 0, poll_end = 0;
-			// nrfx_grtc_syscounter_get(&poll_start);
 			// Create a bitmask with all four button states in the first byte of the payload
 			uint8_t button_state = 0;
 			button_state |= (nrf_gpio_port_pin_read(NRF_P0, 0)) << 0; // Button 1 state in bit 0
@@ -298,27 +297,12 @@ int main(void)
 			button_state |= (nrf_gpio_port_pin_read(NRF_P0, 2)) << 2; // Button 3 state in bit 2
 			button_state |= (nrf_gpio_port_pin_read(NRF_P0, 4)) << 3; // Button 4 state in bit 3
 			tx_payload.data[0] = button_state;
-			// nrfx_grtc_syscounter_get(&poll_end);
 			
 			// Button test: Set the first byte of the payload to the button values (0x00 or 0x01).
 			tx_payload.data[0] = button_state;
-			// printk("Polling buttons took %llu us, button state: 0x%02x\n", poll_end - poll_start, button_state);
 
 			esb_flush_tx();
-			// // leds_update(tx_payload.data[1]);
-
-			// Set pipe
-			// tx_payload.pipe = 0; // Pipe 0
-			// tx_payload.pipe = 1; // Pipe 1
 			err = esb_write_payload(&tx_payload);
-			// nrfx_grtc_syscounter_get(&send_time);
-
-			// if (err) {
-			// 	// LOG_ERR("Payload write failed, err %d", err);
-			// }
-
-			// Benchmark: Increment the first byte of the payload for each packet sent.
-			// tx_payload.data[0] = (tx_payload.data[0] + 1) % 256;
 
 			// Print button inputs and current time
 			if (button_state != last_button_state) {
