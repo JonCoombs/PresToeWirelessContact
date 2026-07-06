@@ -8,6 +8,10 @@
 #define JLINK_TIF_SWD 1
 #define JLINK_SPEED_KHZ 8000
 #define JLINK_DEVICE "nRF54L15_M33"
+#define JLINK_RTTERMINAL_CMD_START 0
+#define JLINK_RTTERMINAL_CMD_STOP 1
+#define RTT_START_ATTEMPTS 100
+#define RTT_START_RETRY_DELAY_MS 10
 
 typedef const char *(__cdecl *JLINKARM_OpenFunc)(void);
 typedef void(__cdecl *JLINKARM_CloseFunc)(void);
@@ -15,17 +19,20 @@ typedef int(__cdecl *JLINKARM_ConnectFunc)(void);
 typedef int(__cdecl *JLINKARM_ExecCommandFunc)(const char *pCommand, char *pBuffer, int BufferSize);
 typedef void(__cdecl *JLINKARM_SetSpeedFunc)(int Speed);
 typedef int(__cdecl *JLINKARM_TIF_SelectFunc)(int Interface);
+typedef int(__cdecl *JLINK_RTTERMINAL_ControlFunc)(int Cmd, unsigned CtrlBlockAddr);
 typedef int(__cdecl *JLINK_RTTERMINAL_ReadFunc)(unsigned BufferIndex, void *pBuffer, unsigned BufferSize);
 
 typedef struct RTTReaderJLink {
     HMODULE dll;
     int is_open;
+    int rtt_started;
     JLINKARM_OpenFunc open;
     JLINKARM_CloseFunc close;
     JLINKARM_ConnectFunc connect;
     JLINKARM_ExecCommandFunc exec_command;
     JLINKARM_SetSpeedFunc set_speed;
     JLINKARM_TIF_SelectFunc tif_select;
+    JLINK_RTTERMINAL_ControlFunc rtt_control;
     JLINK_RTTERMINAL_ReadFunc rtt_read;
 } RTTReaderJLink;
 
@@ -58,10 +65,11 @@ static int load_jlink(RTTReaderJLink *jlink)
     jlink->exec_command = (JLINKARM_ExecCommandFunc)load_symbol(jlink->dll, "JLINKARM_ExecCommand");
     jlink->set_speed = (JLINKARM_SetSpeedFunc)load_symbol(jlink->dll, "JLINKARM_SetSpeed");
     jlink->tif_select = (JLINKARM_TIF_SelectFunc)load_symbol(jlink->dll, "JLINKARM_TIF_Select");
+    jlink->rtt_control = (JLINK_RTTERMINAL_ControlFunc)load_symbol(jlink->dll, "JLINK_RTTERMINAL_Control");
     jlink->rtt_read = (JLINK_RTTERMINAL_ReadFunc)load_symbol(jlink->dll, "JLINK_RTTERMINAL_Read");
 
     if (!jlink->open || !jlink->close || !jlink->connect || !jlink->exec_command ||
-        !jlink->set_speed || !jlink->tif_select || !jlink->rtt_read)
+        !jlink->set_speed || !jlink->tif_select || !jlink->rtt_control || !jlink->rtt_read)
     {
         FreeLibrary(jlink->dll);
         jlink->dll = NULL;
@@ -110,6 +118,48 @@ static int configure_and_connect(RTTReaderJLink *jlink)
     return 0;
 }
 
+static int start_rtt(RTTReaderJLink *jlink)
+{
+    int attempt;
+
+    for (attempt = 0; attempt < RTT_START_ATTEMPTS; ++attempt)
+    {
+        int result = jlink->rtt_control(JLINK_RTTERMINAL_CMD_START, 0);
+
+        if (result >= 0)
+        {
+            jlink->rtt_started = 1;
+            return 0;
+        }
+
+        Sleep(RTT_START_RETRY_DELAY_MS);
+    }
+
+    fprintf(stderr, "Failed to start RTT terminal; RTT control block was not found\n");
+    return 1;
+}
+
+static void cleanup_jlink(RTTReaderJLink *jlink)
+{
+    if (jlink->rtt_started)
+    {
+        jlink->rtt_control(JLINK_RTTERMINAL_CMD_STOP, 0);
+        jlink->rtt_started = 0;
+    }
+
+    if (jlink->is_open)
+    {
+        jlink->close();
+        jlink->is_open = 0;
+    }
+
+    if (jlink->dll)
+    {
+        FreeLibrary(jlink->dll);
+        jlink->dll = NULL;
+    }
+}
+
 void RTT_reader_stop(void)
 {
     InterlockedExchange(&g_stop_requested, 1);
@@ -136,11 +186,13 @@ int RTT_reader_run(void)
 
     if (configure_and_connect(&jlink) != 0)
     {
-        if (jlink.is_open)
-        {
-            jlink.close();
-        }
-        FreeLibrary(jlink.dll);
+        cleanup_jlink(&jlink);
+        return 1;
+    }
+
+    if (start_rtt(&jlink) != 0)
+    {
+        cleanup_jlink(&jlink);
         return 1;
     }
 
@@ -161,10 +213,6 @@ int RTT_reader_run(void)
         }
     }
 
-    if (jlink.is_open)
-    {
-        jlink.close();
-    }
-    FreeLibrary(jlink.dll);
+    cleanup_jlink(&jlink);
     return result;
 }
