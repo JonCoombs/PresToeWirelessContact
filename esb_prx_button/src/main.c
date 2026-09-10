@@ -25,8 +25,10 @@
 // Include GRTC
 #include <nrfx_grtc.h>
 
+bool set_0 = false, set_1 = false;
+
 uint64_t last_time = 0, last_loss_time = 0, number_of_successful_reads = 0, 
-	number_of_lost_packets = 0, ten_seconds_timer = 0, pipe_0_offset = 0;
+	number_of_lost_packets = 0, ten_seconds_timer = 0, pipe_0_offset = 0, RTT_timer = 0;
 
 uint8_t button_state_0 = 0x00, button_state_1 = 0x00;
 
@@ -68,21 +70,26 @@ void event_handler(struct esb_evt const *event)
 
 			// Check for Ack payload
 			if (rx_payload.noack == false) {
-				printk("Ack payload received from pipe %d at time %llu us\n", rx_payload.pipe, current_time);
+				// printf("Ack payload received from pipe %d at time %llu us\n", rx_payload.pipe, current_time);
 
 				// Set pipe 0 offset if not already set
 				if (pipe_0_offset == 0) {
 					// First active PTX, set offset to current time
 					pipe_0_offset = current_time;
-					printk("Pipe 0 offset set to %llu us\n", pipe_0_offset);
+					RTT_timer = current_time;
+					// printf("Pipe 0 offset set to %llu us\n", pipe_0_offset);
 				}
 
 				// Send ACK payload containing the desired offset. Pipe 0 sends offset, Pipe 1 sends offset + 250us
 				uint64_t offset_send = current_time - pipe_0_offset;
 				if (rx_payload.pipe == 0) {
 					offset_send = offset_send % 500; // Send offset from 0us to 500us, offset 0 from pipe 0
+					tx_payload.pipe = 0; // Send ACK payload on pipe 0
+					set_0 = true; // Set flag to indicate that pipe 0 has sent an ACK payload
 				} else if (rx_payload.pipe == 1) {
 					offset_send = (offset_send + 250) % 500; // Send offset from 0us to 500us, offset 250 from pipe 0
+					tx_payload.pipe = 1; // Send ACK payload on pipe 1
+					set_1 = true; // Set flag to indicate that pipe 1 has sent an ACK payload
 				}
 				// Write to payload data. First packet should be 0xFF as a flag to show that the offset is being sent. Then send the offset in the next 4 bytes.
 				tx_payload.data[0] = 0xFF; // Flag to show that the offset is being sent
@@ -90,27 +97,40 @@ void event_handler(struct esb_evt const *event)
 				tx_payload.data[2] = (offset_send >> 16) & 0xFF;
 				tx_payload.data[3] = (offset_send >> 8) & 0xFF;
 				tx_payload.data[4] = offset_send & 0xFF;
-				printk("Sending ACK payload with offset: %llu us\n", offset_send);
+				tx_payload.length = 5; // Set length to 5 bytes, first byte is the flag, next 4 bytes are the offset
+				// printf("Sending ACK payload with offset: %llu us\n", offset_send);
 
 				int err = esb_write_payload(&tx_payload);
 				if (err) {
-					printk("Error while writing ACK payload: %d\n", err);
+					// printf("Error while writing ACK payload: %d\n", err);
 				}
+			} else if (tx_payload.pipe == rx_payload.pipe) {
+				// Erase extraneous data from the TX FIFO buffer
+				esb_flush_tx();
 			}
 
 			// Check pipe
 			if (rx_payload.pipe == 0) {
 				// printk("Received packet from pipe 0, data: %02x\n", rx_payload.data[0]);
-				if (rx_payload.data[0] != button_state_0) {
-					printk("Button value changed on pipe 0: %02x -> %02x, time since last transmission received: %llu us\n", button_state_0, rx_payload.data[0], current_time - last_time);
+				// if (rx_payload.data[0] != button_state_0) {
+					// printk("Button value changed on pipe 0: %02x -> %02x, time since last transmission received: %llu us\n", button_state_0, rx_payload.data[0], current_time - last_time);
 					button_state_0 = rx_payload.data[0];
-				}
+					uint8_t var = 0;
+					// Set var to button_state_0 with the first bit set to 0 for pipe 0
+					var = button_state_0 & 0x7F;
+					// printf("%02x\n", var);
+				// }
 			} else if (rx_payload.pipe == 1) {
 				// printk("Received packet from pipe 1, data: %02x\n", rx_payload.data[0]);
-				if (rx_payload.data[0] != button_state_1) {
-					printk("Button value changed on pipe 1: %02x -> %02x, time since last transmission received: %llu us\n", button_state_1, rx_payload.data[0], current_time - last_time);
+				// if (rx_payload.data[0] != button_state_1) {
+					// printk("Button value changed on pipe 1: %02x -> %02x, time since last transmission received: %llu us\n", button_state_1, rx_payload.data[0], current_time - last_time);
 					button_state_1 = rx_payload.data[0];
-				}
+				// }
+					uint8_t var = 0;
+					// Set var to button_state_1 with the first bit set to 1 for pipe 1
+					var = button_state_1 | 0x80;
+					// printf("%02x\n", var);
+				// printf("Received packet, no-ACK is set to: %d, current time: %llu us\n", rx_payload.noack, current_time);
 			}
 			
 			last_time = current_time;
@@ -119,7 +139,7 @@ void event_handler(struct esb_evt const *event)
 			// LOG_ERR("Error while reading rx packet");
 			uint64_t current_time = 0;
 			nrfx_grtc_syscounter_get(&current_time);
-			printk("Error while reading packet, current time: %llu us\n", current_time);
+			// printk("Error while reading packet, current time: %llu us\n", current_time);
 		}
 		break;
 	}
@@ -304,6 +324,11 @@ int main(void)
 	/* return to idle thread */
 	// return 0;
 	while (1) {
+		nrfx_grtc_syscounter_get(&current_time);
+		if (current_time - RTT_timer > 500) { // 500us cycles
+			printf("WC t_us=%llu p0=%02x p1=%02x\n", current_time, button_state_0, button_state_1);
+			RTT_timer = current_time;
+		}
 		// k_sleep(K_SECONDS(1));
 		// nrfx_grtc_syscounter_get(&current_time);
 		// if (current_time - ten_seconds_timer > 10000000) {

@@ -26,6 +26,9 @@
 // Include GRTC
 #include <nrfx_grtc.h>
 
+#include <hal/nrf_gpio.h>
+#include <nrfx_gpiote.h>
+
 uint64_t send_time = 0;
 uint64_t interval = 500, last_time = 0; // Interval in microseconds for sending packets, last time for synchronization
 
@@ -37,6 +40,7 @@ bool pipe_0 = false; // Flag to determine whether to use pipe 0 or pipe 1 for se
 LOG_MODULE_REGISTER(esb_ptx, CONFIG_ESB_PTX_APP_LOG_LEVEL);
 
 static bool ready = true;
+static bool no_ack = false;
 static struct esb_payload rx_payload;
 static struct esb_payload tx_payload = ESB_CREATE_PAYLOAD(0,
 	0x01, 0x00, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08);
@@ -46,6 +50,46 @@ static struct esb_payload tx_payload = ESB_CREATE_PAYLOAD(0,
 	(RADIO_SHORTS_READY_START_Msk | RADIO_SHORTS_END_DISABLE_Msk |         \
 	 RADIO_SHORTS_ADDRESS_RSSISTART_Msk |                                  \
 	 RADIO_SHORTS_DISABLED_RSSISTOP_Msk)
+
+
+// static uint8_t button_state = 0;
+
+// static void gpiote_evt_handler(nrfx_gpiote_pin_t pin,
+//                                nrfx_gpiote_trigger_t trigger,
+//                                void *ctx)
+// {
+// 	// Update button state based on GPIOTE event, including correctly handling on vs off states. Follow the button state data structure as described below
+// 	if (trigger == NRFX_GPIOTE_TRIGGER_SET) {
+// 		button_state |= (1 << pin);
+// 	} else if (trigger == NRFX_GPIOTE_TRIGGER_CLEAR) {
+// 		button_state &= ~(1 << pin);
+// 	}
+// 	// button_state |= (nrf_gpio_port_pin_read(NRF_P0, 0)) << 0; // Button 1 state in bit 0
+// 	// 		button_state |= (nrf_gpio_port_pin_read(NRF_P0, 1)) << 1; // Button 2 state in bit 1
+// 	// 		button_state |= (nrf_gpio_port_pin_read(NRF_P0, 2)) << 2; // Button 3 state in bit 2
+// 	// 		button_state |= (nrf_gpio_port_pin_read(NRF_P0, 4)) << 3; // Button 4 state in bit 3
+
+	
+	
+// 	// printk("Button pressed on pin %d, latency_time set to: %llu us, data_flag: %d\n", pin, latency_time, data_flag);
+// }
+
+// static const nrfx_gpiote_t gpiote = NRFX_GPIOTE_INSTANCE(30);
+
+// static const nrf_gpio_pin_pull_t pull_config = NRF_GPIO_PIN_NOPULL;
+// static const nrfx_gpiote_trigger_config_t trigger_config = {
+// 	.trigger = NRFX_GPIOTE_TRIGGER_TOGGLE,
+// };
+// static const nrfx_gpiote_handler_config_t handler_config = {
+// 	.handler = gpiote_evt_handler,
+// };
+// static const nrfx_gpiote_input_pin_config_t input_config = {
+// 	.p_pull_config    = &pull_config,
+// 	.p_trigger_config = &trigger_config,
+// 	.p_handler_config = &handler_config,
+// };
+
+// static const nrfx_gpiote_pin_t pins[] = {0, 1, 2, 4};
 
 void event_handler(struct esb_evt const *event)
 {
@@ -92,6 +136,9 @@ void event_handler(struct esb_evt const *event)
 
 				// Turn on no-ACK, synchronization is complete
 				tx_payload.noack = true;
+				no_ack = true;
+
+				printf("Received ACK payload with offset: %llu us, current time: %llu us, last_time set to: %llu us\n", temp_offset, current_time, last_time);
 			}
 		}
 		break;
@@ -254,6 +301,16 @@ int main(void)
 	nrf_gpio_port_pin_input_set(NRF_P0, 2, NRF_GPIO_PIN_NOPULL);
 	nrf_gpio_port_pin_input_set(NRF_P0, 4, NRF_GPIO_PIN_NOPULL);
 
+	// Interrupts
+	// IRQ_DIRECT_CONNECT(NRFX_IRQ_NUMBER_GET(NRF_GPIOTE30), IRQ_PRIO_LOWEST, nrfx_gpiote_30_irq_handler, 0);
+
+	// nrfx_gpiote_init(&gpiote, 0);
+
+	// for (int i = 0; i < 4; i++) {
+	// 	nrfx_gpiote_input_configure(&gpiote, pins[i], &input_config);
+	// 	nrfx_gpiote_trigger_enable(&gpiote, pins[i], true);
+	// }
+
 	err = esb_initialize();
 	if (err) {
 		LOG_ERR("ESB initialization failed, err %d", err);
@@ -285,8 +342,10 @@ int main(void)
 
 	while (1) {
 		nrfx_grtc_syscounter_get(&current_time);
-		if (ready && (current_time - last_time >= interval)) { // Loop every `interval` us based on an internal clock
+		if (ready && (current_time > last_time) && (current_time - last_time >= interval)) { // Loop every `interval` us based on an internal clock
 			ready = false;
+
+			tx_payload.noack = no_ack; // Set no-ACK based on whether synchronization is complete
 			
 			// bool button_pressed = !nrf_gpio_port_pin_read(NRF_P0, 0);
 
@@ -299,14 +358,14 @@ int main(void)
 			tx_payload.data[0] = button_state;
 			
 			// Button test: Set the first byte of the payload to the button values (0x00 or 0x01).
-			tx_payload.data[0] = button_state;
+			// tx_payload.data[0] = button_state;
 
 			esb_flush_tx();
 			err = esb_write_payload(&tx_payload);
 
 			// Print button inputs and current time
 			if (button_state != last_button_state) {
-				printk("Button state changed: 0x%02x, current time: %lld ms\n", button_state, k_uptime_get());
+				printk("Button state changed: 0x%02x, current time: %lld us, last time: %lld us\n", button_state, current_time, last_time);
 				last_button_state = button_state;
 			}
 			// printk("Button state: 0x%02x, current time: %lld ms\n", button_state, k_uptime_get());

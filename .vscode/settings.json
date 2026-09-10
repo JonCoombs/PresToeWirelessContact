@@ -2,6 +2,10 @@
     "cmake.sourceDirectory": "C:/Users/jonat/PresToeWirelessContact/esb_prx_button",
     "nrf-connect.applications": [
         "${workspaceFolder}\\esb_prx_button",
-        "${workspaceFolder}\\esb_ptx_button"
+        "${workspaceFolder}\\esb_ptx_button",
+        "${workspaceFolder}\\esb_prx_benchmarking",
+        "${workspaceFolder}\\esb_ptx_benchmarking",
+        "${workspaceFolder}\\bluetooth_central",
+        "${workspaceFolder}\\bluetooth_peripheral"
     ]
 }
