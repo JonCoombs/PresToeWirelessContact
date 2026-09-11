@@ -12,4 +12,14 @@ config ESB_PTX_APP_LOG_LEVEL
 	int "Log level for the ESB PTX sample"
 	default 4
 
+config ESB_PTX_PIPE
+	int "ESB pipe this transmitter uses"
+	default 0
+	range 0 1
+	help
+	  Which ESB pipe this foot sensor transmits on. The two PTX devices must
+	  be built with different values: the PRX gives pipe 0 a zero phase offset
+	  and pipe 1 a half-interval offset, so the two feet interleave inside the
+	  polling interval. Build with -DCONFIG_ESB_PTX_PIPE=1 for the second foot.
+
 endmenu

@@ -12,3 +12,7 @@ FILE(GLOB app_sources src/*.c)
 # NORDIC SDK APP START
 target_sources(app PRIVATE ${app_sources})
 # NORDIC SDK APP END
+
+# Wire format shared by the PTX and PRX benchmark firmware and by the host
+# bridge in bench_host/.
+target_include_directories(app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../shared)

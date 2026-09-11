@@ -1,0 +1,73 @@
+// Aggregated health of the ESB wireless contact link, published by
+// bench_host/prx_lcm_bridge.py running on the robot computer.
+//
+// Loss is counted in missed polling intervals. Each PTX foot sensor transmits
+// once every tx_interval_us microseconds, so the gap between two consecutive
+// receptions on the same pipe divided by that interval gives the number of
+// polls that went missing in between.
+//
+// Index 0 is ESB pipe 0 and index 1 is ESB pipe 1. Which foot that corresponds
+// to is set by CONFIG_ESB_PTX_PIPE when each transmitter is flashed.
+
+struct wireless_contact_stats_lcmt
+{
+  // --- time bases -------------------------------------------------------
+  int64_t host_utime;          // robot CLOCK_REALTIME at publish, microseconds
+  int64_t host_mono_utime;     // robot CLOCK_MONOTONIC at publish, microseconds
+  int64_t prx_utime;           // PRX GRTC at publish, unwrapped, microseconds
+  int64_t prx_host_offset_us;  // host_mono_utime - prx_utime, minimum filtered
+  float   prx_host_drift_ppm;  // PRX clock drift against the robot clock
+  float   window_s;            // length of the window the windowed fields cover
+  int32_t tx_interval_us;      // nominal PTX polling interval
+
+  // --- link state -------------------------------------------------------
+  int8_t  link_up[2];          // 1 if a packet arrived within the last window
+  int32_t seq[2];              // newest PTX sequence number seen
+  int8_t  contact[2];          // newest contact bitmask from the foot sensor
+  float   age_us[2];           // age of the newest packet at publish time
+
+  // --- windowed, since the previous message -----------------------------
+  int32_t received[2];         // packets received
+  int32_t missed[2];           // missed polling intervals, inferred from gaps
+  int32_t expected[2];         // received + missed
+  float   loss_rate[2];        // missed / expected, 0 when expected is 0
+  int32_t max_burst[2];        // longest run of consecutive missed polls
+  int32_t ambiguous_gaps[2];   // gaps too far from a whole number of intervals
+
+  float   interval_mean_us[2]; // gap between consecutive receptions, same pipe
+  float   interval_min_us[2];
+  float   interval_max_us[2];
+  float   interval_p99_us[2];
+
+  float   latency_mean_us[2];  // PTX transmit to PRX receive, offset removed
+  float   latency_min_us[2];
+  float   latency_max_us[2];
+  float   latency_p99_us[2];
+
+  // --- cumulative, since the bridge started -----------------------------
+  int64_t cum_received[2];
+  int64_t cum_missed[2];
+  float   cum_loss_rate[2];
+  int64_t burst_hist[2][5];    // runs of 1, 2, 3, 4 and 5-or-more missed polls
+
+  // --- cross-checks and stream health -----------------------------------
+  // cum_missed_seq counts the same loss using the PTX sequence numbers rather
+  // than the receive gaps. The two should agree; a divergence means either the
+  // polling interval is not what tx_interval_us claims or a transmitter reset.
+  int64_t cum_missed_seq[2];
+  int64_t cum_ambiguous_gaps[2];  // ambiguous gaps over the whole run
+  int64_t prx_rx_count[2];        // counters computed on the PRX itself
+  int64_t prx_missed_count[2];
+  int64_t prx_dropped_records;    // records the PRX could not push over RTT
+  int64_t host_parse_errors;      // malformed bytes seen by the host framer
+  int64_t host_resyncs;           // times the framer had to hunt for alignment
+  int64_t prx_resync_count;       // transmitter restarts seen by the PRX
+
+  // --- controller alignment ---------------------------------------------
+  // The bridge subscribes to one controller channel purely to timestamp it on
+  // the same monotonic clock as the radio data. ctrl_last_mono_utime is when
+  // the most recent controller message arrived, which pins the controller
+  // sample stream to the PRX time base without the controller doing anything.
+  int64_t ctrl_last_mono_utime;
+  int64_t ctrl_msg_count;
+}

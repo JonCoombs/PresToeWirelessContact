@@ -25,13 +25,39 @@
 // Include GRTC
 #include <nrfx_grtc.h>
 
-bool set_0 = false, set_1 = false, latency_mode = true, packet_loss_mode = false, first_packet = true;
+#include <SEGGER_RTT.h>
+#include <string.h>
 
-uint64_t last_time = 0, last_loss_time = 0, number_of_successful_reads = 0, 
-	number_of_lost_packets = 0, ten_seconds_timer = 0, pipe_0_offset = 0, RTT_timer = 0,
-	max_latency = 0, single_loss_count = 0, double_loss_count = 0, triple_loss_count = 0, quadruple_loss_count = 0;
+#include "esb_bench_protocol.h"
 
-uint8_t button_state_0 = 0x00, button_state_1 = 0x00;
+/* A sequence jump larger than this is treated as a PTX restart rather than as
+ * a run of lost packets, so a reboot cannot inflate the loss counters.
+ */
+#define ESB_BENCH_MAX_SEQ_DELTA 1000u
+
+/* How often the PRX pushes its on-device counters to the host. */
+#define ESB_BENCH_SUMMARY_PERIOD_MS 100
+
+bool set_0 = false, set_1 = false;
+
+uint64_t pipe_0_offset = 0, RTT_timer = 0;
+
+/* Benchmark counters. Written from the radio interrupt, read by the summary
+ * thread. Every field is a single 32-bit word, so reads stay coherent.
+ */
+static uint32_t bench_rx_count[ESB_BENCH_NUM_PIPES];
+static uint32_t bench_missed_gap[ESB_BENCH_NUM_PIPES];
+static uint32_t bench_missed_seq[ESB_BENCH_NUM_PIPES];
+static uint32_t bench_dropped_records;
+static uint32_t bench_resync_count;
+
+/* Per-pipe reception state, radio interrupt only. */
+static uint32_t bench_last_rx_us[ESB_BENCH_NUM_PIPES];
+static uint16_t bench_last_seq[ESB_BENCH_NUM_PIPES];
+static bool bench_have_last[ESB_BENCH_NUM_PIPES];
+
+/* Records skipped since the last successful write, reported in the next one. */
+static uint16_t bench_pending_dropped;
 
 LOG_MODULE_REGISTER(esb_prx, CONFIG_ESB_PRX_APP_LOG_LEVEL);
 
@@ -50,37 +76,141 @@ static void leds_update(uint8_t value)
 	dk_set_leds(leds_mask);
 }
 
+/* Push one record onto the RTT channel. The channel is configured for
+ * skip-on-full, so a host that stops reading costs records but never stalls
+ * the radio interrupt. Skipped records are counted and reported to the host.
+ */
+static void bench_rtt_write(const void *record, unsigned int len)
+{
+	unsigned int written = SEGGER_RTT_Write(ESB_BENCH_RTT_CHANNEL, record, len);
+
+	if (written != len) {
+		bench_dropped_records++;
+		if (bench_pending_dropped < UINT16_MAX) {
+			bench_pending_dropped++;
+		}
+	}
+}
+
+/* Account for one received payload and emit its packet record. */
+static void bench_on_payload(const struct esb_payload *payload, uint32_t t_rx_us)
+{
+	struct esb_bench_packet_record record;
+	uint8_t pipe = payload->pipe;
+	uint16_t seq = 0;
+	uint32_t t_tx_us = 0;
+	uint8_t contact = 0;
+
+	if (pipe >= ESB_BENCH_NUM_PIPES) {
+		return;
+	}
+
+	if (payload->length >= ESB_BENCH_PAYLOAD_LEN) {
+		seq = (uint16_t)payload->data[ESB_BENCH_PL_SEQ_LO] |
+		      ((uint16_t)payload->data[ESB_BENCH_PL_SEQ_HI] << 8);
+		t_tx_us = (uint32_t)payload->data[ESB_BENCH_PL_TTX_0] |
+			  ((uint32_t)payload->data[ESB_BENCH_PL_TTX_1] << 8) |
+			  ((uint32_t)payload->data[ESB_BENCH_PL_TTX_2] << 16) |
+			  ((uint32_t)payload->data[ESB_BENCH_PL_TTX_3] << 24);
+		contact = payload->data[ESB_BENCH_PL_CONTACT];
+	}
+
+	bench_rx_count[pipe]++;
+
+	if (bench_have_last[pipe]) {
+		/* Unsigned arithmetic makes both differences wrap correctly. */
+		uint32_t gap_us = t_rx_us - bench_last_rx_us[pipe];
+		uint32_t intervals = esb_bench_gap_to_intervals(gap_us);
+		uint16_t seq_delta = (uint16_t)(seq - bench_last_seq[pipe]);
+
+		if (intervals > 1u) {
+			bench_missed_gap[pipe] += intervals - 1u;
+		}
+
+		if (seq_delta == 0u || seq_delta > ESB_BENCH_MAX_SEQ_DELTA) {
+			bench_resync_count++;
+		} else {
+			bench_missed_seq[pipe] += seq_delta - 1u;
+		}
+	}
+
+	bench_last_rx_us[pipe] = t_rx_us;
+	bench_last_seq[pipe] = seq;
+	bench_have_last[pipe] = true;
+
+	record.sync = ESB_BENCH_SYNC_PACKET;
+	record.pipe = pipe;
+	record.seq = seq;
+	record.t_rx_us = t_rx_us;
+	record.t_tx_us = t_tx_us;
+	record.dropped = bench_pending_dropped;
+	record.contact = contact;
+	record.xor8 = esb_bench_xor8((const uint8_t *)&record,
+				     ESB_BENCH_PACKET_RECORD_LEN - 1);
+
+	bench_pending_dropped = 0;
+	bench_rtt_write(&record, ESB_BENCH_PACKET_RECORD_LEN);
+}
+
+/* Emit the on-device counters. These stay correct even when packet records
+ * are skipped, so the host can always recover exact totals.
+ */
+static void bench_emit_summary(void)
+{
+	static uint16_t summary_seq;
+	struct esb_bench_summary_record record;
+	uint64_t now = 0;
+
+	nrfx_grtc_syscounter_get(&now);
+
+	memset(&record, 0, sizeof(record));
+	record.sync = ESB_BENCH_SYNC_SUMMARY;
+	record.flags = 0;
+	record.summary_seq = summary_seq++;
+	record.t_us = (uint32_t)now;
+	for (int i = 0; i < ESB_BENCH_NUM_PIPES; i++) {
+		record.rx_count[i] = bench_rx_count[i];
+		record.missed_gap[i] = bench_missed_gap[i];
+		record.missed_seq[i] = bench_missed_seq[i];
+	}
+	record.dropped_records = bench_dropped_records;
+	record.resync_count = bench_resync_count;
+	record.xor8 = esb_bench_xor8((const uint8_t *)&record,
+				     ESB_BENCH_SUMMARY_RECORD_LEN - 1);
+
+	bench_rtt_write(&record, ESB_BENCH_SUMMARY_RECORD_LEN);
+}
+
 void event_handler(struct esb_evt const *event)
 {
 	switch (event->evt_id) {
 	case ESB_EVENT_TX_SUCCESS:
 		LOG_DBG("TX SUCCESS EVENT");
-		printk("TX success, current time: %lld ms\n", k_uptime_get());
 		break;
 	case ESB_EVENT_TX_FAILED:
 		LOG_DBG("TX FAILED EVENT");
 		break;
 	case ESB_EVENT_RX_RECEIVED:
-		// uint64_t current_time = 0;
-		// nrfx_grtc_syscounter_get(&current_time);
-		// printk("Received packet, time before packet read: %llu us\n", current_time);
-		if (esb_read_rx_payload(&rx_payload) == 0) {
+		/* Drain the FIFO. Leaving a queued payload behind would be counted
+		 * later as a missed polling interval, which is the very quantity
+		 * this firmware exists to measure.
+		 */
+		while (esb_read_rx_payload(&rx_payload) == 0) {
 			uint64_t current_time = 0;
 			nrfx_grtc_syscounter_get(&current_time);
 
-			// Check for Ack payload
+			/* Check for Ack payload */
 			if (rx_payload.noack == false) {
-				// printf("Ack payload received from pipe %d at time %llu us\n", rx_payload.pipe, current_time);
-
-				// Set pipe 0 offset if not already set
+				/* Set pipe 0 offset if not already set */
 				if (pipe_0_offset == 0) {
-					// First active PTX, set offset to current time
+					/* First active PTX, set offset to current time */
 					pipe_0_offset = current_time;
 					RTT_timer = current_time;
-					// printf("Pipe 0 offset set to %llu us\n", pipe_0_offset);
 				}
 
-				// Send ACK payload containing the desired offset. Pipe 0 sends offset, Pipe 1 sends offset + 250us
+				/* Send ACK payload containing the desired offset. Pipe 0 sends
+				 * offset, Pipe 1 sends offset + 250us
+				 */
 				uint64_t offset_send = current_time - pipe_0_offset;
 				if (rx_payload.pipe == 0) {
 					offset_send = offset_send % 500; // Send offset from 0us to 500us, offset 0 from pipe 0
@@ -91,115 +221,34 @@ void event_handler(struct esb_evt const *event)
 					tx_payload.pipe = 1; // Send ACK payload on pipe 1
 					set_1 = true; // Set flag to indicate that pipe 1 has sent an ACK payload
 				}
-				// Write to payload data. First packet should be 0xFF as a flag to show that the offset is being sent. Then send the offset in the next 4 bytes.
+				/* Write to payload data. First packet should be 0xFF as a flag
+				 * to show that the offset is being sent. Then send the offset in
+				 * the next 4 bytes.
+				 */
 				tx_payload.data[0] = 0xFF; // Flag to show that the offset is being sent
 				tx_payload.data[1] = (offset_send >> 24) & 0xFF;
 				tx_payload.data[2] = (offset_send >> 16) & 0xFF;
 				tx_payload.data[3] = (offset_send >> 8) & 0xFF;
 				tx_payload.data[4] = offset_send & 0xFF;
 				tx_payload.length = 5; // Set length to 5 bytes, first byte is the flag, next 4 bytes are the offset
-				// printf("Sending ACK payload with offset: %llu us\n", offset_send);
 
 				int err = esb_write_payload(&tx_payload);
 				if (err) {
-					// printf("Error while writing ACK payload: %d\n", err);
+					/* Nothing useful to do here, and printing would
+					 * perturb the timing being measured.
+					 */
 				}
 			} else if (tx_payload.pipe == rx_payload.pipe) {
-				// Erase extraneous data from the TX FIFO buffer
+				/* Erase extraneous data from the TX FIFO buffer */
 				esb_flush_tx();
-			} 
-			
-			if (rx_payload.noack == true) {
-				// Receive data
-				// if (latency_mode) {
-				// 	uint64_t current_time = 0;
-				// 	nrfx_grtc_syscounter_get(&current_time);
-				// 	if (first_packet) {
-				// 		first_packet = false;
-				// 		printf("Received first packet, difference between current time and pipe_0_offset: %llu us\n", current_time - pipe_0_offset);
-				// 		break;
-				// 	}
-				// 	// Check if the packet is 0x00; if so, do nothing
-				// 	// if (rx_payload.data[0] == 0x00 && rx_payload.data[1] == 0x00 && rx_payload.data[2] == 0x00 && rx_payload.data[3] == 0x00) {
-				// 	// 	break;
-				// 	// };
-				// 	// PTX will send the time BETWEEN sensor input and packet send, reveive this and save in a uint_64_t variable
-				// 	uint64_t temp_offset = current_time - last_time; // Calculate the time between the last packet received and the current packet received
-				// 	// // Read the next 4 bytes of the payload into temp_offset
-				// 	// temp_offset = (uint64_t)rx_payload.data[3] << 24 |
-				// 	// 		(uint64_t)rx_payload.data[2] << 16 |
-				// 	// 		(uint64_t)rx_payload.data[1] << 8 |
-				// 	// 		(uint64_t)rx_payload.data[0];
-				// 	// // // If data is from pipe 1, add 250us to temp_offset
-				// 	// // if (rx_payload.pipe == 1) {
-				// 	// // 	temp_offset += 250;
-				// 	// // }
-				// 	// // Add half the difference between current_time and pipe_0_offset modulo 500
-				// 	// temp_offset += ((current_time - pipe_0_offset) % 500) / 2; // Adding one-way airtime latency
-				// 	// // Print the temp_offset in microseconds
-				// 	printf("Latency: %llu us\n", temp_offset);
-				// }
-				// else if (packet_loss_mode) {
-				// 	number_of_successful_reads++;
-				// 	uint64_t current_time = 0;
-				// 	nrfx_grtc_syscounter_get(&current_time);
-				// 	// If the time since last packet received is greater than 750us, increment number_of_lost_packets
-				// 	if (current_time - last_time > 750) {
-				// 		number_of_lost_packets++;
-				// 		// Increment single_loss_count if the time since last packet received is greater than 750us and less than 1250us
-				// 		if (current_time - last_time < 1250) {
-				// 			single_loss_count++;
-				// 		}
-				// 	}
-				// 	// Check for double-loss events
-				// 	if (current_time - last_time > 1250 && current_time - last_time < 1750) {
-				// 		double_loss_count++;
-				// 		// printf("Double-loss event detected, double_loss_count: %llu\n", double_loss_count);
-				// 	}
-				// 	// Check for triple-loss events
-				// 	if (current_time - last_time > 1750) {
-				// 		triple_loss_count++;
-				// 		// printf("Triple-loss event detected, triple_loss_count: %llu\n", triple_loss_count);
-				// 	}
-				// 	// Update max_latency if temp_offset is greater
-				// 	if (current_time - last_time > max_latency) {
-				// 		max_latency = current_time - last_time;
-				// 	}
-				// }
-				// else if (rx_payload.pipe == 0) {
-				// 	// printk("Received packet from pipe 0, data: %02x\n", rx_payload.data[0]);
-				// 	// if (rx_payload.data[0] != button_state_0) {
-				// 		// printk("Button value changed on pipe 0: %02x -> %02x, time since last transmission received: %llu us\n", button_state_0, rx_payload.data[0], current_time - last_time);
-				// 		button_state_0 = rx_payload.data[0];
-				// 		uint8_t var = 0;
-				// 		// Set var to button_state_0 with the first bit set to 0 for pipe 0
-				// 		var = button_state_0 & 0x7F;
-				// 		// printf("%02x\n", var);
-				// 	// }
-				// } else if (rx_payload.pipe == 1) {
-				// 	// printk("Received packet from pipe 1, data: %02x\n", rx_payload.data[0]);
-				// 	// if (rx_payload.data[0] != button_state_1) {
-				// 		// printk("Button value changed on pipe 1: %02x -> %02x, time since last transmission received: %llu us\n", button_state_1, rx_payload.data[0], current_time - last_time);
-				// 		button_state_1 = rx_payload.data[0];
-				// 	// }
-				// 		uint8_t var = 0;
-				// 		// Set var to button_state_1 with the first bit set to 1 for pipe 1
-				// 		var = button_state_1 | 0x80;
-				// 		// printf("%02x\n", var);
-				// 	// printf("Received packet, no-ACK is set to: %d, current time: %llu us\n", rx_payload.noack, current_time);
-				// }
-
-				uint64_t current_time = 0;
-				nrfx_grtc_syscounter_get(&current_time);
-				printk("Difference: %llu us\n", current_time - last_time);
-				last_time = current_time;
 			}
 
-		} else {
-			// LOG_ERR("Error while reading rx packet");
-			uint64_t current_time = 0;
-			nrfx_grtc_syscounter_get(&current_time);
-			// printk("Error while reading packet, current time: %llu us\n", current_time);
+			if (rx_payload.noack == true) {
+				/* Synchronized benchmark traffic. Record it and return;
+				 * no formatting or printing happens on this path.
+				 */
+				bench_on_payload(&rx_payload, (uint32_t)current_time);
+			}
 		}
 		break;
 	}
@@ -330,7 +379,17 @@ int esb_initialize(void)
 int main(void)
 {
 	int err;
-	
+
+	BUILD_ASSERT(sizeof(struct esb_bench_packet_record) == ESB_BENCH_PACKET_RECORD_LEN,
+		     "packet record layout changed");
+	BUILD_ASSERT(sizeof(struct esb_bench_summary_record) == ESB_BENCH_SUMMARY_RECORD_LEN,
+		     "summary record layout changed");
+
+	/* Never let a full RTT buffer block the radio interrupt. Records are
+	 * dropped instead, and the drop is reported to the host.
+	 */
+	SEGGER_RTT_SetFlagsUpBuffer(ESB_BENCH_RTT_CHANNEL, SEGGER_RTT_MODE_NO_BLOCK_SKIP);
+
 	printk("Current time since boot: %lld ms\n", k_uptime_get());
 
 	LOG_INF("Enhanced ShockBurst prx sample");
@@ -339,12 +398,6 @@ int main(void)
 	if (err) {
 		return 0;
 	}
-
-	// err = dk_leds_init();
-	// if (err) {
-	// 	LOG_ERR("LEDs initialization failed, err %d", err);
-	// 	return 0;
-	// }
 
 	err = esb_initialize();
 	if (err) {
@@ -373,31 +426,14 @@ int main(void)
 	esb_set_base_address_1((uint8_t[]){0xC2, 0xC2, 0xC2, 0xC2});
 	esb_set_prefixes((uint8_t[]){0xE7, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8}, 8);
 
-	// Log message to verify working RTT - works
-	printk("Started, about to return to idle\n");
-	printk("Current time since boot: %lld ms\n", k_uptime_get());
-	
-	//Test GRTC
-	uint64_t current_time = 0;
-	nrfx_grtc_syscounter_get(&current_time);
-	printk("Current time: %llu us\n", current_time);
+	printk("Benchmark records on RTT channel %d, %u us polling interval\n",
+	       ESB_BENCH_RTT_CHANNEL, ESB_BENCH_TX_INTERVAL_US);
 
-	/* return to idle thread */
-	return 0;
-	// while (1) {
-	// 	nrfx_grtc_syscounter_get(&current_time);
-	// 	// if (current_time - RTT_timer > 500) { // 500us cycles
-	// 	// if (current_time - RTT_timer > 1000000) { // 5 second cycles
-	// 	// 	// printf("WC t_us=%llu p0=%02x p1=%02x\n", current_time, button_state_0, button_state_1);
-	// 	// 	// printf("Number of successful reads: %llu, number of lost packets: %llu, max latency: %llu, double-loss events: %llu, triple-loss events: %llu, quadruple-loss events: %llu\n", current_time / 1000000, number_of_successful_reads, number_of_lost_packets, max_latency, double_loss_count, triple_loss_count, quadruple_loss_count);
-	// 	// 	printf("Number of successful reads: %llu, number of single loss events: %llu, number of double loss events: %llu, number of triple loss events: %llu, loss percent: %llu\n", number_of_successful_reads, single_loss_count, double_loss_count, triple_loss_count, (single_loss_count + double_loss_count + triple_loss_count) / (number_of_successful_reads + single_loss_count + double_loss_count + triple_loss_count) * 100);
-	// 	// 	RTT_timer = current_time;
-	// 	// }
-	// 	// k_sleep(K_SECONDS(1));
-	// 	// nrfx_grtc_syscounter_get(&current_time);
-	// 	// if (current_time - ten_seconds_timer > 10000000) {
-	// 	// 	printk("Number of successful reads: %llu, number of lost packets: %llu\n", number_of_successful_reads, number_of_lost_packets);
-	// 	// 	ten_seconds_timer = current_time;
-	// 	// }
-	// }
+	/* Publish the on-device counters at a steady low rate. The host uses
+	 * them to reconcile any packet records lost to a full RTT buffer.
+	 */
+	while (1) {
+		k_sleep(K_MSEC(ESB_BENCH_SUMMARY_PERIOD_MS));
+		bench_emit_summary();
+	}
 }
