@@ -29,11 +29,11 @@ class wireless_contact_stats_lcmt(object):
     aggregate stream alone, which is why the per-pipe timelines exist.
     """
 
-    __slots__ = ["host_utime", "host_mono_utime", "prx_utime", "prx_host_offset_us", "prx_host_drift_ppm", "window_s", "tx_interval_us", "slot_us", "transmitters", "slot_locked", "slot_from_pipe_ids", "slot_changes", "link_up", "age_us", "received", "missed", "expected", "loss_rate", "max_burst", "ambiguous_gaps", "outages", "gap_mean_us", "gap_min_us", "gap_max_us", "gap_p99_us", "cum_received", "cum_missed", "cum_expected", "cum_loss_rate", "cum_ambiguous_gaps", "cum_outages", "longest_gap_us", "burst_hist", "coverage", "cum_coverage", "host_parse_errors", "lines_skipped", "have_pipe_ids", "other_pipe_received", "pipe_up", "pipe_age_us", "pipe_received", "pipe_missed", "pipe_expected", "pipe_loss_rate", "pipe_max_burst", "pipe_ambiguous_gaps", "pipe_gap_mean_us", "pipe_gap_min_us", "pipe_gap_max_us", "pipe_gap_p99_us", "pipe_cum_received", "pipe_cum_missed", "pipe_cum_expected", "pipe_cum_loss_rate", "pipe_cum_ambiguous_gaps", "pipe_longest_gap_us", "pipe_open_missed", "pipe_cum_loss_rate_events", "pipe_cum_outages", "pipe_cum_duplicates", "pipe_rate_hz", "pipe_burst_hist", "ctrl_last_mono_utime", "ctrl_msg_count"]
+    __slots__ = ["host_utime", "host_mono_utime", "prx_utime", "prx_host_offset_us", "prx_host_drift_ppm", "window_s", "tx_interval_us", "slot_us", "transmitters", "slot_locked", "slot_from_pipe_ids", "slot_changes", "link_up", "age_us", "received", "missed", "expected", "loss_rate", "max_burst", "ambiguous_gaps", "outages", "gap_mean_us", "gap_min_us", "gap_max_us", "gap_p99_us", "cum_received", "cum_missed", "cum_expected", "cum_loss_rate", "cum_ambiguous_gaps", "cum_outages", "longest_gap_us", "burst_hist", "coverage", "cum_coverage", "host_parse_errors", "lines_skipped", "have_pipe_ids", "other_pipe_received", "pipe_up", "pipe_age_us", "pipe_received", "pipe_missed", "pipe_expected", "pipe_loss_rate", "pipe_max_burst", "pipe_ambiguous_gaps", "pipe_gap_mean_us", "pipe_gap_min_us", "pipe_gap_max_us", "pipe_gap_p99_us", "pipe_cum_received", "pipe_cum_missed", "pipe_cum_expected", "pipe_cum_loss_rate", "pipe_cum_ambiguous_gaps", "pipe_longest_gap_us", "pipe_open_missed", "pipe_cum_loss_rate_events", "pipe_cum_outages", "pipe_cum_duplicates", "pipe_rate_hz", "pipe_interval_us", "pipe_burst_hist", "ctrl_last_mono_utime", "ctrl_msg_count"]
 
-    __typenames__ = ["int64_t", "int64_t", "int64_t", "int64_t", "float", "float", "int32_t", "float", "int32_t", "int8_t", "int8_t", "int32_t", "int8_t", "float", "int32_t", "int32_t", "int32_t", "float", "int32_t", "int32_t", "int32_t", "float", "float", "float", "float", "int64_t", "int64_t", "int64_t", "float", "int64_t", "int64_t", "int64_t", "int64_t", "float", "float", "int64_t", "int64_t", "int8_t", "int64_t", "int8_t", "float", "int32_t", "int32_t", "int32_t", "float", "int32_t", "int32_t", "float", "float", "float", "float", "int64_t", "int64_t", "int64_t", "float", "int64_t", "int64_t", "int64_t", "float", "int64_t", "int64_t", "float", "int64_t", "int64_t", "int64_t"]
+    __typenames__ = ["int64_t", "int64_t", "int64_t", "int64_t", "float", "float", "int32_t", "float", "int32_t", "int8_t", "int8_t", "int32_t", "int8_t", "float", "int32_t", "int32_t", "int32_t", "float", "int32_t", "int32_t", "int32_t", "float", "float", "float", "float", "int64_t", "int64_t", "int64_t", "float", "int64_t", "int64_t", "int64_t", "int64_t", "float", "float", "int64_t", "int64_t", "int8_t", "int64_t", "int8_t", "float", "int32_t", "int32_t", "int32_t", "float", "int32_t", "int32_t", "float", "float", "float", "float", "int64_t", "int64_t", "int64_t", "float", "int64_t", "int64_t", "int64_t", "float", "int64_t", "int64_t", "float", "float", "int64_t", "int64_t", "int64_t"]
 
-    __dimensions__ = [None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, [8], None, None, None, None, None, None, [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2, 8], None, None]
+    __dimensions__ = [None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, [8], None, None, None, None, None, None, [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2, 8], None, None]
 
     def __init__(self):
         self.host_utime = 0
@@ -81,7 +81,7 @@ class wireless_contact_stats_lcmt(object):
 
         self.slot_us = 0.0
         """
-        polling interval of one transmitter
+        forced polling interval, 0 when detected per sensor
         LCM Type: float
         """
 
@@ -303,6 +303,12 @@ class wireless_contact_stats_lcmt(object):
 
         self.pipe_rate_hz = [ 0.0 for dim0 in range(2) ]
         """ LCM Type: float[2] """
+        self.pipe_interval_us = [ 0.0 for dim0 in range(2) ]
+        """
+        Each sensor's polling interval, forced or detected from its own gaps.
+        LCM Type: float[2]
+        """
+
         self.pipe_burst_hist = [ [ 0 for dim1 in range(8) ] for dim0 in range(2) ]
         """ LCM Type: int64_t[2][8] """
         self.ctrl_last_mono_utime = 0
@@ -350,6 +356,7 @@ class wireless_contact_stats_lcmt(object):
         buf.write(struct.pack('>2q', *self.pipe_cum_outages[:2]))
         buf.write(struct.pack('>2q', *self.pipe_cum_duplicates[:2]))
         buf.write(struct.pack('>2f', *self.pipe_rate_hz[:2]))
+        buf.write(struct.pack('>2f', *self.pipe_interval_us[:2]))
         for i0 in range(2):
             buf.write(struct.pack('>8q', *self.pipe_burst_hist[i0][:8]))
         buf.write(struct.pack(">qq", self.ctrl_last_mono_utime, self.ctrl_msg_count))
@@ -393,6 +400,7 @@ class wireless_contact_stats_lcmt(object):
         self.pipe_cum_outages = struct.unpack('>2q', buf.read(16))
         self.pipe_cum_duplicates = struct.unpack('>2q', buf.read(16))
         self.pipe_rate_hz = struct.unpack('>2f', buf.read(8))
+        self.pipe_interval_us = struct.unpack('>2f', buf.read(8))
         self.pipe_burst_hist = []
         for i0 in range(2):
             self.pipe_burst_hist.append(struct.unpack('>8q', buf.read(64)))
@@ -402,7 +410,7 @@ class wireless_contact_stats_lcmt(object):
     @staticmethod
     def _get_hash_recursive(parents):
         if wireless_contact_stats_lcmt in parents: return 0
-        tmphash = (0x8215f77eecd90e15) & 0xffffffffffffffff
+        tmphash = (0x5c0476b31a71839a) & 0xffffffffffffffff
         tmphash  = (((tmphash<<1)&0xffffffffffffffff) + (tmphash>>63)) & 0xffffffffffffffff
         return tmphash
     _packed_fingerprint = None

@@ -77,6 +77,8 @@ def build_parser() -> argparse.ArgumentParser:
     src.add_argument("--sim-seed", type=int, default=None)
     src.add_argument("--sim-transmitters", type=int, default=2,
                      help="how many transmitters the simulated source runs")
+    src.add_argument("--sim-interval-us", type=int, default=TX_INTERVAL_US,
+                     help="polling interval of each simulated transmitter")
     src.add_argument("--sim-no-pipe-ids", dest="sim_pipe_ids",
                      action="store_false",
                      help="have the simulated source omit the pipe id, to "
@@ -96,8 +98,9 @@ def build_parser() -> argparse.ArgumentParser:
                      help="also write the raw record stream to this file")
 
     cfg = p.add_argument_group("measurement")
-    cfg.add_argument("--tx-interval-us", type=int, default=TX_INTERVAL_US,
-                     help="polling interval of one transmitter")
+    cfg.add_argument("--tx-interval-us", type=int, default=0,
+                     help="force every sensor's polling interval; 0, the "
+                          "default, detects it per sensor from its own gaps")
     cfg.add_argument("--transmitters", type=int, default=0,
                      help="how many transmitters are on the air; 0 works it "
                           "out from the data, which is the default")
@@ -315,6 +318,7 @@ class Bridge:
         msg.pipe_cum_outages = [p.cum_outages for p in pipes]
         msg.pipe_cum_duplicates = [p.cum_duplicates for p in pipes]
         msg.pipe_rate_hz = [p.rate_hz for p in pipes]
+        msg.pipe_interval_us = [p.interval_us for p in pipes]
         msg.pipe_burst_hist = [list(p.burst_hist) for p in pipes]
 
         msg.ctrl_last_mono_utime = self.ctrl.last_mono_us if self.ctrl else 0
@@ -356,8 +360,12 @@ class Bridge:
               f"{self.args.rate:g} Hz"
               + (f" + {self.args.packets_channel}" if self.args.publish_packets
                  else ""))
-        print(f"[prx-bridge] polling interval: {self.args.tx_interval_us} us "
-              "per sensor")
+        if self.args.tx_interval_us > 0:
+            print(f"[prx-bridge] polling interval: {self.args.tx_interval_us} us "
+                  "per sensor, forced")
+        else:
+            print("[prx-bridge] polling interval: detected per sensor from "
+                  "its first few hundred gaps")
         print(f"[prx-bridge] a gap longer than {self.args.outage_us} us counts "
               "as one dropout, not one loss per poll")
         if self.ctrl:
@@ -378,7 +386,8 @@ class Bridge:
                 if not pipe.cum_received:
                     continue
                 tag = "" if pipe.up else " SILENT"
-                parts.append(f"pipe{i} {pipe.rate_hz:4.0f}/s "
+                parts.append(f"pipe{i} @{pipe.interval_us:.0f}us "
+                             f"{pipe.rate_hz:4.0f}/s "
                              f"loss {pipe.cum_loss_rate * 100:5.2f}% "
                              f"(outage-collapsed {pipe.cum_loss_rate_events * 100:5.2f}%)"
                              f"{tag}")
@@ -397,6 +406,7 @@ class Bridge:
         elapsed = max(1e-6, time.monotonic() - self._t_start)
         agg = self.agg
         agg.slot.finish()
+        agg.finish()
         snap = self.agg.snapshot(time.monotonic() * 1e6)
 
         print("")
@@ -417,7 +427,11 @@ class Bridge:
                   f"missed {snap.cum_missed} polls "
                   f"({snap.cum_loss_rate * 100:.4f}%)")
         else:
-            print(f"  {self.args.tx_interval_us} us polling interval per sensor")
+            how = "forced" if self.args.tx_interval_us > 0 else "detected"
+            print("  polling interval: "
+                  + ", ".join(f"pipe {i} {p.interval_us:.0f} us"
+                              for i, p in enumerate(snap.pipes) if p.interval_us)
+                  + f" ({how})")
             print("")
             print(f"  {'':7}{'received':>10}{'rate':>8}{'loss':>9}"
                   f"{'loss, outage':>14}{'outages':>9}{'dupes':>8}{'worst gap':>13}")

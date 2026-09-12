@@ -28,7 +28,7 @@ struct wireless_contact_stats_lcmt
   float   window_s;            // period the windowed fields cover
 
   // --- what the slot was taken to be ------------------------------------
-  int32_t tx_interval_us;      // polling interval of one transmitter
+  int32_t tx_interval_us;      // forced polling interval, 0 when detected per sensor
   float   slot_us;             // expected spacing between receptions
   int32_t transmitters;        // tx_interval_us / slot_us
   int8_t  slot_locked;         // 0 while still being estimated from the data
@@ -118,6 +118,8 @@ struct wireless_contact_stats_lcmt
   // cannot produce on its own.
   int64_t pipe_cum_duplicates[2];
   float   pipe_rate_hz[2];
+  // Each sensor's polling interval, forced or detected from its own gaps.
+  float   pipe_interval_us[2];
   int64_t pipe_burst_hist[2][8];
 
   // --- controller alignment ---------------------------------------------

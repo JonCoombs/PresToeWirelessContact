@@ -10,7 +10,7 @@ itself.
 
 ```
   PTX foot sensor (pipe 0) ─┐
-                            ├─ 500 us polling ──> PRX board ──USB/RTT──> robot computer
+                            ├───── polling ─────> PRX board ──USB/RTT──> robot computer
   PTX foot sensor (pipe 1) ─┘                                                 │
                                                                     prx_lcm_bridge.py
                                                                               │
@@ -42,7 +42,7 @@ The receiver's RTT buffer has to be big enough, in its `prj.conf`:
 CONFIG_SEGGER_RTT_BUFFER_SIZE_UP=32768
 ```
 
-Two feet polling at 500 us produce about 4000 lines a second, roughly 25 kB/s,
+Two feet at 500 us, or one foot at 250 us, produce about 4000 lines a second, roughly 25 kB/s,
 and the Zephyr default up-buffer of 1024 bytes holds only about 40 ms of that.
 This matters more than it looks: gaps are the only record of time passing, so
 a line the host never receives disappears without a trace. The `coverage`
@@ -54,7 +54,7 @@ Two counts, answering different questions.
 
 **Per foot**, which is what the experiment is about. Each transmitter is
 measured against its own previous packet and the full polling interval, so a
-500 us gap is nominal and 1000 us means that foot missed one poll:
+one-interval gap is nominal and two intervals means that foot missed one poll:
 
     intervals = round(pipe_gap / tx_interval)
     missed    = intervals - 1
@@ -75,17 +75,18 @@ Gaps that are not near a whole number of intervals are counted separately as
 **ambiguous** rather than folded into the loss number, so a broken assumption
 shows up as a number instead of quietly corrupting the result.
 
-The number of transmitters comes from counting how many distinct pipes turn up,
-which beats inferring it. Without pipe ids the bridge falls back to the median
-of the first few hundred gaps, the median being right because loss only ever
-makes a gap longer. Either way it reports what it decided and where it got it.
-Override with `--transmitters 2` if you would rather state it.
+The polling interval is detected per sensor from its own gaps, so the same
+scripts handle 500 us with two feet and 250 us with one without being told. It
+is the most common gap, which holds even under heavy loss because a lost poll
+lengthens one line rather than multiplying the long ones. The summary prints
+what it detected, and `--tx-interval-us` forces a value if you ever need to.
 
 | Published field | Meaning |
 |---|---|
 | `pipe_missed`, `pipe_cum_missed` | polls that foot missed |
 | `pipe_loss_rate`, `pipe_cum_loss_rate` | missed / (missed + received), per foot |
-| `pipe_gap_*_us` | that foot's own inter-packet gap, nominally 500 us |
+| `pipe_gap_*_us` | that foot's own inter-packet gap, nominally one polling interval |
+| `pipe_interval_us` | that foot's polling interval, detected or forced |
 | `pipe_burst_hist` | that foot's loss runs of 1 to 7 and 8-or-more polls |
 | `pipe_max_burst`, `pipe_longest_gap_us` | that foot's worst case |
 | `missed`, `cum_missed` | missed slots across the link |
@@ -137,7 +138,7 @@ Useful options:
 | Option | Why |
 |---|---|
 | `--transmitters 2` | state the slot instead of inferring it |
-| `--tx-interval-us` | if the firmware polling interval is not 500 us |
+| `--tx-interval-us 250` | force the polling interval instead of detecting it per sensor |
 | `--rtt-backend pylink\|telnet\|rttlogger` | force one way of reading RTT |
 | `--rate 200` | publish stats faster than the default 100 Hz |
 | `--no-publish-packets` | aggregated stats only, no per-packet detail |
@@ -280,12 +281,12 @@ than a bare number per packet. Run with `--raw-capture` and look at the file.
 Raise `CONFIG_SEGGER_RTT_BUFFER_SIZE_UP`. Until then the loss rate is measured
 over only the fraction of the run that got through.
 
-**Many ambiguous gaps.** Receive gaps are not landing near whole multiples of
-the slot. Either the polling interval is not what `--tx-interval-us` says, or
-the number of transmitters changed mid-run. The reported slot and median gap
-say which.
+**Many ambiguous gaps.** Gaps are not landing near whole multiples of a
+sensor's polling interval. Either a forced `--tx-interval-us` is wrong, or the
+firmware's interval changed mid-run. The summary prints the interval each
+sensor was measured against.
 
-**The slot came out wrong.** It comes from how many distinct pipes appear in
-the first few hundred packets, so a foot that only starts transmitting later is
-not counted. Start the bridge once both feet are up, or pass `--transmitters`
-explicitly. The summary says which source it used.
+**The interval came out wrong.** It is the most common gap among a sensor's
+first 200 lines, so a sensor that starts in a burst of heavy loss could read
+as twice its real interval. The summary prints what was detected; pass
+`--tx-interval-us` to override it.

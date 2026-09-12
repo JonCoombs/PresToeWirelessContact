@@ -447,7 +447,9 @@ class SimulatedSource(ByteSource):
 
     def __init__(self, loss_rate: float = 0.01, jitter_us: float = 4.0,
                  seed: Optional[int] = None, transmitters: int = 2,
-                 emit_pipe: bool = True) -> None:
+                 emit_pipe: bool = True,
+                 interval_us: int = TX_INTERVAL_US) -> None:
+        self._interval = interval_us
         self._rng = random.Random(seed)
         self._loss = loss_rate
         self._jitter = jitter_us
@@ -455,7 +457,7 @@ class SimulatedSource(ByteSource):
         self._transmitters = max(1, min(transmitters, 4))
 
         self._t0_mono = time.monotonic()
-        step = TX_INTERVAL_US / self._transmitters
+        step = self._interval / self._transmitters
         self._next_slot = [i * step for i in range(self._transmitters)]
         self._pipe_last: dict = {}
 
@@ -469,7 +471,7 @@ class SimulatedSource(ByteSource):
             slot = self._next_slot[pipe]
             if slot > now_us:
                 break
-            self._next_slot[pipe] = slot + TX_INTERVAL_US
+            self._next_slot[pipe] = slot + self._interval
 
             if self._rng.random() < self._loss:
                 continue
@@ -493,7 +495,7 @@ class SimulatedSource(ByteSource):
 
     def describe(self) -> str:
         return (f"{self.name} loss={self._loss:.4f} "
-                f"transmitters={self._transmitters}"
+                f"transmitters={self._transmitters} every {self._interval} us"
                 + ("" if self._emit_pipe else ", no pipe ids"))
 
 
@@ -513,7 +515,9 @@ def open_source(args) -> ByteSource:
     if spec == "sim":
         return SimulatedSource(loss_rate=args.sim_loss, seed=args.sim_seed,
                                transmitters=max(1, args.sim_transmitters),
-                               emit_pipe=args.sim_pipe_ids)
+                               emit_pipe=args.sim_pipe_ids,
+                               interval_us=getattr(args, "sim_interval_us",
+                                                   TX_INTERVAL_US))
     if spec.startswith("file:"):
         return FileSource(spec[len("file:"):], realtime=args.replay_realtime)
     if spec.startswith("serial:"):

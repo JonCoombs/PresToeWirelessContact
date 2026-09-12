@@ -76,8 +76,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="also write every packet to this CSV")
     p.add_argument("--stats-channel", default="wireless_contact_stats")
     p.add_argument("--packets-channel", default="wireless_contact_packets")
-    p.add_argument("--tx-interval-us", type=int, default=500,
-                   help="polling interval of one sensor")
+    p.add_argument("--tx-interval-us", type=int, default=0,
+                   help="force every sensor's polling interval; 0, the default, "
+                        "detects it per sensor from its own gaps")
     p.add_argument("--outage-us", type=int, default=10000,
                    help="a gap at least this long counts as one dropout rather "
                         "than one loss per poll inside it")
@@ -331,7 +332,31 @@ def recompute_from_gaps(packets, args):
         for i in range(msg.n):
             host += msg.gap_us[i]
             agg.on_gap(GapSample(int(msg.gap_us[i]), msg.pipe[i]), host)
+    agg.finish()
     return agg.snapshot(host)
+
+
+def apply_intervals(per_packet, intervals):
+    """Recount missed polls per packet against each sensor's own interval.
+
+    The per-packet stream carries the bridge's count, made with whatever
+    interval the bridge assumed when it ran. Recounting here from the printed
+    gap keeps the scenario table and the plots consistent with the sensor
+    table, including for logs recorded before the polling rate changed.
+    """
+    if not intervals:
+        return
+    seen = set()
+    for i, pipe in enumerate(per_packet["pipe"]):
+        interval = intervals.get(pipe)
+        if interval is None:
+            continue
+        if pipe not in seen:            # a sensor's first line has no predecessor
+            seen.add(pipe)
+            per_packet["missed"][i] = per_packet["pipe_missed"][i] = 0
+            continue
+        n = max(0, int(per_packet["gap_us"][i] / interval + 0.5) - 1)
+        per_packet["missed"][i] = per_packet["pipe_missed"][i] = n
 
 
 def print_sensor_table(snap, args):
@@ -341,12 +366,12 @@ def print_sensor_table(snap, args):
               f"missed {snap.cum_missed} polls "
               f"({snap.cum_loss_rate * 100:.2f}%)")
         return
-    print(f"  {'':7}{'received':>10}{'rate':>8}{'loss':>9}{'loss, outage':>14}"
-          f"{'outages':>9}{'dupes':>8}{'worst gap':>13}")
-    print(f"  {'':7}{'':>10}{'pkt/s':>8}{'':>9}{'= 1 event':>14}"
+    print(f"  {'':7}{'interval':>10}{'received':>10}{'rate':>8}{'loss':>9}"
+          f"{'loss, outage':>14}{'outages':>9}{'dupes':>8}{'worst gap':>13}")
+    print(f"  {'':7}{'us':>10}{'':>10}{'pkt/s':>8}{'':>9}{'= 1 event':>14}"
           f"{'':>9}{'':>8}{'':>13}")
     for i, p in rows:
-        print(f"  pipe {i}{p.cum_received:>10}{p.rate_hz:>8.0f}"
+        print(f"  pipe {i}{p.interval_us:>10.0f}{p.cum_received:>10}{p.rate_hz:>8.0f}"
               f"{p.cum_loss_rate * 100:>8.2f}%"
               f"{p.cum_loss_rate_events * 100:>13.2f}%"
               f"{p.cum_outages:>9}{p.cum_duplicates:>8}"
@@ -382,7 +407,14 @@ def summarize(stats, per_packet, controller, scenario_rows, other, ctrl_note, ar
         print(f"  (controller trace not decoded: {ctrl_note})")
 
     print("")
-    print(f"Polling interval: {last.tx_interval_us} us per sensor")
+    intervals = getattr(args, "pipe_intervals", {})
+    if intervals:
+        how = "forced" if args.tx_interval_us > 0 else "detected from the gaps"
+        print("Polling interval: "
+              + ", ".join(f"pipe {p} {iv:.0f} us" for p, iv in sorted(intervals.items()))
+              + f" ({how})")
+    else:
+        print(f"Polling interval: {last.tx_interval_us} us per sensor")
     print(f"Sensors seen:     {last.transmitters}")
 
     if last.have_pipe_ids:
@@ -531,13 +563,15 @@ def make_figure(stats, per_packet, controller, windows, scenario_rows,
     _panel_loss_rate(axes[0][1], stats_t, stats, args.loss_window)
     _panel_missed_events(axes[1][0], per_packet)
     last = stats[-1][1]
+    detected = list(getattr(args, "pipe_intervals", {}).values())
+    ref_interval = detected[0] if detected else (last.tx_interval_us or 500)
     if scenario_rows:
         # With the experiment mode driving the run, loss by scenario is the
         # result; the raw gap scatter is already covered by the two panels below.
         _panel_scenario_loss(axes[1][1], scenario_rows)
     else:
-        _panel_gaps(axes[1][1], per_packet, last.slot_us, last.tx_interval_us)
-    _panel_gap_hist(axes[2][0], per_packet, last.slot_us, last.tx_interval_us)
+        _panel_gaps(axes[1][1], per_packet, last.slot_us, ref_interval)
+    _panel_gap_hist(axes[2][0], per_packet, last.slot_us, ref_interval)
     _panel_coverage(axes[2][1], stats_t, stats, args.coverage_warmup)
 
     # Mark the measured windows on every panel that shares the time axis, so a
@@ -849,7 +883,11 @@ def main(argv=None) -> int:
         print("")
         print(f"Per sensor, recomputed from {sum(m.n for _, m in packets)} "
               "printed gaps:")
-        print_sensor_table(recompute_from_gaps(packets, args), args)
+        sensor_snap = recompute_from_gaps(packets, args)
+        print_sensor_table(sensor_snap, args)
+        args.pipe_intervals = {i: p.interval_us
+                               for i, p in enumerate(sensor_snap.pipes)
+                               if p.interval_us}
         print("")
     if not stats:
         summarize(stats, {"gap_us": [], "pipe": [], "pipe_gap_us": []},
@@ -858,6 +896,7 @@ def main(argv=None) -> int:
 
     time_map = build_time_map(stats)
     per_packet = gather_packets(packets, time_map)
+    apply_intervals(per_packet, getattr(args, "pipe_intervals", {}))
     t0 = stats[0][0] / 1e6
     windows = scenario_windows(scenarios, t0)
     scenario_rows = scenario_breakdown(windows, {

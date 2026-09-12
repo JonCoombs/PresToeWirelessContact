@@ -28,6 +28,7 @@ assumption shows up as a number instead of corrupting the result.
 
 from __future__ import annotations
 
+import collections
 from dataclasses import dataclass, field
 from statistics import median
 from typing import List, Optional
@@ -61,6 +62,31 @@ DEFAULT_COVERAGE_WARMUP_S = 2.0
 DEFAULT_DRAIN_RATIO = 1.5     # receiver-seconds per host-second before it counts
 DEFAULT_DRAIN_WINDOW_S = 0.25
 DEFAULT_DRAIN_MAX_S = 20.0
+
+# Polling interval detection. Each sensor's interval is read off its own gaps
+# rather than assumed: the firmware has run at 500 us with two transmitters and
+# at 250 us with one, and loss only means something against the right one.
+_INTERVAL_SAMPLES = 200        # gaps held per sensor before deciding
+_INTERVAL_FALLBACK_US = TX_INTERVAL_US
+
+
+def estimate_interval(gaps: List[float]) -> Optional[float]:
+    """The polling interval implied by one sensor's printed gaps.
+
+    Gaps are whole multiples of the interval and loss only ever makes one
+    longer, so the most common gap is the interval itself even under heavy
+    loss: a lost poll turns one line into a longer line, it does not multiply
+    the long ones. Duplicates are shorter but rare and do not move the mode.
+    The mode is taken at 10 us resolution, then refined with the median of the
+    gaps near it so the printed +-1 us jitter does not bias the result.
+    """
+    usable = [g for g in gaps if 50 <= g <= 20_000]
+    if not usable:
+        return None
+    bins = collections.Counter(int(g / 10 + 0.5) * 10 for g in usable)
+    mode = max(bins.items(), key=lambda kv: (kv[1], -kv[0]))[0]
+    near = sorted(g for g in usable if abs(g - mode) <= 0.15 * mode)
+    return float(round(near[len(near) // 2])) if near else float(mode)
 
 # Largest number of interleaved transmitters the slot search will consider.
 _MAX_TRANSMITTERS = 4
@@ -198,6 +224,7 @@ class PipeSnapshot:
     """One transmitter, measured against its own previous packet."""
 
     up: bool = False
+    interval_us: float = 0.0   # fixed, or detected from its gaps
     age_us: float = 0.0
     received: int = 0
     missed: int = 0
@@ -308,6 +335,10 @@ class _PipeState:
         self.longest_gap_us = 0
         self.elapsed_us = 0        # this sensor's own timeline, from its gaps
         self.burst_hist = [0] * BURST_BUCKETS
+        # This sensor's polling interval, fixed by the caller or detected from
+        # its own gaps. Gaps are held in `pending` until it is known.
+        self.interval_us: Optional[float] = None
+        self.pending: List[tuple] = []
 
 
 class GapAggregator:
@@ -321,12 +352,13 @@ class GapAggregator:
         coverage_warmup_s: float = DEFAULT_COVERAGE_WARMUP_S,
         drain_enabled: bool = False,   # the caller decides; see prx_lcm_bridge
     ) -> None:
+        # 0 means detect the interval per sensor from its own gaps.
         self.tx_interval_us = tx_interval_us
         self.tolerance_fraction = tolerance_fraction
         self.outage_us = outage_us
         self.link_timeout_us = link_timeout_s * 1e6
 
-        self.slot = SlotEstimator(tx_interval_us, transmitters)
+        self.slot = SlotEstimator(tx_interval_us or TX_INTERVAL_US, transmitters)
         self.window = _Window()
         self.pipes = [_PipeState() for _ in range(NUM_PIPES)]
         # Used only when the firmware prints a bare gap with no pipe id. Then
@@ -487,6 +519,37 @@ class GapAggregator:
 
     def _account_state(self, state: "_PipeState", gap_us: int,
                        host_mono_us: float) -> tuple:
+        """Route one gap to the accounting once the sensor's interval is known."""
+        if state.interval_us is None and self.tx_interval_us > 0:
+            state.interval_us = float(self.tx_interval_us)
+        if state.interval_us is not None:
+            return self._apply(state, gap_us, host_mono_us)
+
+        # Interval not yet known: hold the gap, then replay everything held once
+        # there are enough to decide, so the opening packets still count.
+        state.pending.append((gap_us, host_mono_us))
+        state.last_host_us = host_mono_us
+        if len(state.pending) < _INTERVAL_SAMPLES:
+            return float(gap_us), 0
+        return self._lock_interval(state)
+
+    def _lock_interval(self, state: "_PipeState") -> tuple:
+        found = estimate_interval([g for g, _ in state.pending])
+        state.interval_us = found if found else float(_INTERVAL_FALLBACK_US)
+        pending, state.pending = state.pending, []
+        result = (0.0, 0)
+        for gap, host in pending:
+            result = self._apply(state, gap, host)
+        return result
+
+    def finish(self) -> None:
+        """Decide the interval for any sensor still collecting, for short runs."""
+        for state in self.pipes + [self._nopipe]:
+            if state.interval_us is None and state.pending:
+                self._lock_interval(state)
+
+    def _apply(self, state: "_PipeState", gap_us: int,
+               host_mono_us: float) -> tuple:
         """Account for one sensor's own inter-packet interval.
 
         The receiver keeps a last_time PER PIPE, so the number it prints on a
@@ -504,14 +567,14 @@ class GapAggregator:
 
         missed = 0
         if state.last_t is not None:
-            intervals, residual = _missed_from(gap_us, self.tx_interval_us)
+            intervals, residual = _missed_from(gap_us, state.interval_us)
             missed = max(0, intervals - 1)
 
             if intervals < 1:
                 # Shorter than one poll: this sensor cannot beat its own
                 # cadence, so the packet is a duplicate delivery.
                 state.cum_duplicates += 1
-            elif residual > self.tx_interval_us * self.tolerance_fraction:
+            elif residual > state.interval_us * self.tolerance_fraction:
                 state.window.ambiguous += 1
                 state.cum_ambiguous += 1
 
@@ -540,7 +603,9 @@ class GapAggregator:
         snap = Snapshot()
         win = self.window
 
-        snap.slot_us = float(self.tx_interval_us)
+        known = [st.interval_us for st in self.pipes + [self._nopipe]
+                 if st.interval_us]
+        snap.slot_us = float(known[0]) if known else float(self.tx_interval_us)
         snap.transmitters = max(1, len(self.slot.pipes_seen))
         snap.slot_locked = True
         snap.slot_from_pipe_ids = self.slot.from_pipe_ids
@@ -642,9 +707,11 @@ class GapAggregator:
         # been silent for a second has missed those polls whether or not it ever
         # sends again. When it does send, the closed gap lands in cum_missed and
         # this term returns to zero, so nothing is counted twice.
-        if state.last_t is not None and self._newest_elapsed_us > state.elapsed_us:
+        out.interval_us = state.interval_us or 0.0
+        if (state.last_t is not None and state.interval_us
+                and self._newest_elapsed_us > state.elapsed_us):
             open_gap = self._newest_elapsed_us - state.elapsed_us
-            out.open_missed = max(0, int(open_gap / self.tx_interval_us + 0.5) - 1)
+            out.open_missed = max(0, int(open_gap / state.interval_us + 0.5) - 1)
 
         out.cum_outages = state.cum_outages
         out.cum_duplicates = state.cum_duplicates

@@ -419,5 +419,82 @@ class TestClockHandling(unittest.TestCase):
         self.assertEqual(value, 0xFFFFFF00 + 0x200)
 
 
+class TestIntervalDetection(unittest.TestCase):
+    """Each sensor's polling interval is read off its own gaps.
+
+    The firmware has run at 500 us with two transmitters and at 250 us with
+    one. Against the wrong interval a nominal 250 us gap reads as half a poll
+    and a missed poll at 250 reads as nominal, so loss is badly undercounted.
+    """
+
+    @staticmethod
+    def _stream(interval, n, loss=0.0, seed=0, dupes=0):
+        rng = random.Random(seed)
+        gaps, pending, truth = [], 0, 0
+        for _ in range(n):
+            if rng.random() < loss:
+                pending += 1
+                truth += 1
+                continue
+            gaps.append(interval * (pending + 1) + rng.randint(-1, 1))
+            pending = 0
+        for k in range(dupes):
+            gaps.insert(50 + 97 * k, 132)
+        return gaps, truth
+
+    def test_estimate_250_despite_loss_and_duplicates(self):
+        from wireless_bench.linkstats import estimate_interval
+        gaps, _ = self._stream(250, 400, loss=0.05, seed=1, dupes=3)
+        self.assertEqual(estimate_interval(gaps), 250.0)
+
+    def test_estimate_500(self):
+        from wireless_bench.linkstats import estimate_interval
+        gaps, _ = self._stream(500, 400, loss=0.05, seed=2)
+        self.assertEqual(estimate_interval(gaps), 500.0)
+
+    def test_auto_detects_250_and_counts_loss_exactly(self):
+        gaps, truth = self._stream(250, 4000, loss=0.03, seed=3)
+        agg = GapAggregator(tx_interval_us=0)
+        feed_gaps(agg, gaps, pipes=[0] * len(gaps))
+        agg.finish()
+        state = agg.pipes[0]
+        self.assertEqual(state.interval_us, 250.0)
+        self.assertEqual(state.cum_received, len(gaps))
+        self.assertEqual(state.cum_missed, truth)
+        self.assertEqual(state.cum_ambiguous, 0)
+
+    def test_packets_held_while_detecting_are_counted(self):
+        agg = GapAggregator(tx_interval_us=0)
+        feed_gaps(agg, [250] * 50, pipes=[0] * 50)
+        self.assertEqual(agg.pipes[0].cum_received, 0)   # still deciding
+        agg.finish()
+        self.assertEqual(agg.pipes[0].cum_received, 50)
+        self.assertEqual(agg.pipes[0].interval_us, 250.0)
+
+    def test_forced_interval_is_honoured(self):
+        agg = GapAggregator(tx_interval_us=500)
+        feed_gaps(agg, [250] * 300, pipes=[0] * 300)
+        self.assertEqual(agg.pipes[0].interval_us, 500.0)
+        # Why detection is the default: forced to 500, every 250 gap is off-grid.
+        self.assertGreater(agg.pipes[0].cum_ambiguous, 250)
+
+    def test_sensors_with_different_intervals(self):
+        agg = GapAggregator(tx_interval_us=0)
+        gaps = [250, 500] * 400
+        pipes = [0, 1] * 400
+        feed_gaps(agg, gaps, pipes)
+        agg.finish()
+        self.assertEqual(agg.pipes[0].interval_us, 250.0)
+        self.assertEqual(agg.pipes[1].interval_us, 500.0)
+        self.assertEqual(agg.pipes[0].cum_missed, 0)
+        self.assertEqual(agg.pipes[1].cum_missed, 0)
+
+    def test_library_default_is_still_a_fixed_500(self):
+        agg = GapAggregator()
+        feed_gaps(agg, [500] * 10, pipes=[0] * 10)
+        self.assertEqual(agg.pipes[0].interval_us, 500.0)
+        self.assertEqual(agg.pipes[0].cum_received, 10)
+
+
 if __name__ == "__main__":
     unittest.main()

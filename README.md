@@ -9,7 +9,7 @@ controller's own log.
 
 | Path | What it is |
 |---|---|
-| `esb_ptx_benchmarking/` | PTX firmware, one per foot, polls every 500 us |
+| `esb_ptx_benchmarking/` | PTX firmware; its polling interval is set in the source, 500 us with two feet or 250 us with one |
 | `esb_prx_benchmarking/` | PRX firmware, on the robot, emits binary records over RTT |
 | `esb_ptx_button/`, `esb_prx_button/` | earlier button-based samples |
 | `shared/esb_bench_protocol.h` | the wire format, shared by firmware and host |
