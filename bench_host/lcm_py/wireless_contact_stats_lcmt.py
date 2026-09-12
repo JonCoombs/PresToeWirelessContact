@@ -9,23 +9,31 @@ import struct
 
 class wireless_contact_stats_lcmt(object):
     """
-    Aggregated health of the ESB wireless contact link, published by
+    Health of the ESB wireless contact link, published by
     bench_host/prx_lcm_bridge.py running on the robot computer.
     
-    Loss is counted in missed polling intervals. Each PTX foot sensor transmits
-    once every tx_interval_us microseconds, so the gap between two consecutive
-    receptions on the same pipe divided by that interval gives the number of
-    polls that went missing in between.
+    The receiver prints "<pipe> <gap>" per received packet, where gap is the
+    microseconds since the previous packet on any pipe.
     
-    Index 0 is ESB pipe 0 and index 1 is ESB pipe 1. Which foot that corresponds
-    to is set by CONFIG_ESB_PTX_PIPE when each transmitter is flashed.
+    The pipe_ fields are the per-foot numbers and are what the experiment is
+    about. Each transmitter is measured against its own previous packet and the
+    full polling interval:
+    
+    intervals = round(pipe_gap / tx_interval_us)
+    missed    = intervals - 1
+    
+    The unprefixed fields are the same arithmetic for the link as a whole,
+    against the slot, which is the spacing between receptions from any
+    transmitter. Two feet polling at 500 us interleaved half an interval apart
+    give a 250 us slot. A missed slot cannot be attributed to a foot from the
+    aggregate stream alone, which is why the per-pipe timelines exist.
     """
 
-    __slots__ = ["host_utime", "host_mono_utime", "prx_utime", "prx_host_offset_us", "prx_host_drift_ppm", "window_s", "tx_interval_us", "link_up", "seq", "contact", "age_us", "received", "missed", "expected", "loss_rate", "max_burst", "ambiguous_gaps", "interval_mean_us", "interval_min_us", "interval_max_us", "interval_p99_us", "latency_mean_us", "latency_min_us", "latency_max_us", "latency_p99_us", "cum_received", "cum_missed", "cum_loss_rate", "burst_hist", "cum_missed_seq", "cum_ambiguous_gaps", "prx_rx_count", "prx_missed_count", "prx_dropped_records", "host_parse_errors", "host_resyncs", "prx_resync_count", "ctrl_last_mono_utime", "ctrl_msg_count"]
+    __slots__ = ["host_utime", "host_mono_utime", "prx_utime", "prx_host_offset_us", "prx_host_drift_ppm", "window_s", "tx_interval_us", "slot_us", "transmitters", "slot_locked", "slot_from_pipe_ids", "slot_changes", "link_up", "age_us", "received", "missed", "expected", "loss_rate", "max_burst", "ambiguous_gaps", "outages", "gap_mean_us", "gap_min_us", "gap_max_us", "gap_p99_us", "cum_received", "cum_missed", "cum_expected", "cum_loss_rate", "cum_ambiguous_gaps", "cum_outages", "longest_gap_us", "burst_hist", "coverage", "cum_coverage", "host_parse_errors", "lines_skipped", "have_pipe_ids", "other_pipe_received", "pipe_up", "pipe_age_us", "pipe_received", "pipe_missed", "pipe_expected", "pipe_loss_rate", "pipe_max_burst", "pipe_ambiguous_gaps", "pipe_gap_mean_us", "pipe_gap_min_us", "pipe_gap_max_us", "pipe_gap_p99_us", "pipe_cum_received", "pipe_cum_missed", "pipe_cum_expected", "pipe_cum_loss_rate", "pipe_cum_ambiguous_gaps", "pipe_longest_gap_us", "pipe_open_missed", "pipe_cum_loss_rate_events", "pipe_cum_outages", "pipe_cum_duplicates", "pipe_rate_hz", "pipe_burst_hist", "ctrl_last_mono_utime", "ctrl_msg_count"]
 
-    __typenames__ = ["int64_t", "int64_t", "int64_t", "int64_t", "float", "float", "int32_t", "int8_t", "int32_t", "int8_t", "float", "int32_t", "int32_t", "int32_t", "float", "int32_t", "int32_t", "float", "float", "float", "float", "float", "float", "float", "float", "int64_t", "int64_t", "float", "int64_t", "int64_t", "int64_t", "int64_t", "int64_t", "int64_t", "int64_t", "int64_t", "int64_t", "int64_t", "int64_t"]
+    __typenames__ = ["int64_t", "int64_t", "int64_t", "int64_t", "float", "float", "int32_t", "float", "int32_t", "int8_t", "int8_t", "int32_t", "int8_t", "float", "int32_t", "int32_t", "int32_t", "float", "int32_t", "int32_t", "int32_t", "float", "float", "float", "float", "int64_t", "int64_t", "int64_t", "float", "int64_t", "int64_t", "int64_t", "int64_t", "float", "float", "int64_t", "int64_t", "int8_t", "int64_t", "int8_t", "float", "int32_t", "int32_t", "int32_t", "float", "int32_t", "int32_t", "float", "float", "float", "float", "int64_t", "int64_t", "int64_t", "float", "int64_t", "int64_t", "int64_t", "float", "int64_t", "int64_t", "float", "int64_t", "int64_t", "int64_t"]
 
-    __dimensions__ = [None, None, None, None, None, None, None, [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2, 5], [2], [2], [2], [2], None, None, None, None, None, None]
+    __dimensions__ = [None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, [8], None, None, None, None, None, None, [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2, 8], None, None]
 
     def __init__(self):
         self.host_utime = 0
@@ -48,7 +56,7 @@ class wireless_contact_stats_lcmt(object):
 
         self.prx_host_offset_us = 0
         """
-        PRX GRTC at publish, unwrapped, microseconds
+        receiver clock, rebuilt by summing the gaps
         LCM Type: int64_t
         """
 
@@ -60,170 +68,249 @@ class wireless_contact_stats_lcmt(object):
 
         self.window_s = 0.0
         """
-        PRX clock drift against the robot clock
+        receiver clock drift against the robot clock
         LCM Type: float
         """
 
         self.tx_interval_us = 0
         """
-        length of the window the windowed fields cover
+        period the windowed fields cover
+        --- what the slot was taken to be ------------------------------------
         LCM Type: int32_t
         """
 
-        self.link_up = [ 0 for dim0 in range(2) ]
+        self.slot_us = 0.0
         """
-        nominal PTX polling interval
+        polling interval of one transmitter
+        LCM Type: float
+        """
+
+        self.transmitters = 0
+        """
+        expected spacing between receptions
+        LCM Type: int32_t
+        """
+
+        self.slot_locked = 0
+        """
+        tx_interval_us / slot_us
+        LCM Type: int8_t
+        """
+
+        self.slot_from_pipe_ids = 0
+        """
+        0 while still being estimated from the data
+        LCM Type: int8_t
+        """
+
+        self.slot_changes = 0
+        """
+        1 when transmitters came from counting pipes
+        Times a transmitter turned up after the slot was already fixed. Non-zero
+        means the link-level counters were restarted at the last such moment,
+        because everything before it was measured against the wrong slot. Per-pipe
+        counters are unaffected.
+        LCM Type: int32_t
+        """
+
+        self.link_up = 0
+        """
         --- link state -------------------------------------------------------
-        LCM Type: int8_t[2]
+        LCM Type: int8_t
         """
 
-        self.seq = [ 0 for dim0 in range(2) ]
+        self.age_us = 0.0
+        """ LCM Type: float """
+        self.received = 0
         """
-        1 if a packet arrived within the last window
-        LCM Type: int32_t[2]
-        """
-
-        self.contact = [ 0 for dim0 in range(2) ]
-        """
-        newest PTX sequence number seen
-        LCM Type: int8_t[2]
-        """
-
-        self.age_us = [ 0.0 for dim0 in range(2) ]
-        """
-        newest contact bitmask from the foot sensor
-        LCM Type: float[2]
-        """
-
-        self.received = [ 0 for dim0 in range(2) ]
-        """
-        age of the newest packet at publish time
+        time since the last line arrived
         --- windowed, since the previous message -----------------------------
-        LCM Type: int32_t[2]
+        LCM Type: int32_t
         """
 
-        self.missed = [ 0 for dim0 in range(2) ]
+        self.missed = 0
         """
         packets received
-        LCM Type: int32_t[2]
+        LCM Type: int32_t
         """
 
-        self.expected = [ 0 for dim0 in range(2) ]
+        self.expected = 0
         """
-        missed polling intervals, inferred from gaps
-        LCM Type: int32_t[2]
+        missed polling slots, inferred from gaps
+        LCM Type: int32_t
         """
 
-        self.loss_rate = [ 0.0 for dim0 in range(2) ]
+        self.loss_rate = 0.0
         """
         received + missed
-        LCM Type: float[2]
+        LCM Type: float
         """
 
-        self.max_burst = [ 0 for dim0 in range(2) ]
+        self.max_burst = 0
         """
-        missed / expected, 0 when expected is 0
-        LCM Type: int32_t[2]
-        """
-
-        self.ambiguous_gaps = [ 0 for dim0 in range(2) ]
-        """
-        longest run of consecutive missed polls
-        LCM Type: int32_t[2]
+        missed / expected
+        LCM Type: int32_t
         """
 
-        self.interval_mean_us = [ 0.0 for dim0 in range(2) ]
+        self.ambiguous_gaps = 0
         """
-        gaps too far from a whole number of intervals
-        LCM Type: float[2]
-        """
-
-        self.interval_min_us = [ 0.0 for dim0 in range(2) ]
-        """
-        gap between consecutive receptions, same pipe
-        LCM Type: float[2]
+        longest run of consecutive missed slots
+        LCM Type: int32_t
         """
 
-        self.interval_max_us = [ 0.0 for dim0 in range(2) ]
-        """ LCM Type: float[2] """
-        self.interval_p99_us = [ 0.0 for dim0 in range(2) ]
-        """ LCM Type: float[2] """
-        self.latency_mean_us = [ 0.0 for dim0 in range(2) ]
-        """ LCM Type: float[2] """
-        self.latency_min_us = [ 0.0 for dim0 in range(2) ]
+        self.outages = 0
         """
-        PTX transmit to PRX receive, offset removed
-        LCM Type: float[2]
+        gaps too far from a whole number of slots
+        LCM Type: int32_t
         """
 
-        self.latency_max_us = [ 0.0 for dim0 in range(2) ]
-        """ LCM Type: float[2] """
-        self.latency_p99_us = [ 0.0 for dim0 in range(2) ]
-        """ LCM Type: float[2] """
-        self.cum_received = [ 0 for dim0 in range(2) ]
+        self.gap_mean_us = 0.0
+        """
+        gaps long enough to count as a dropout
+        LCM Type: float
+        """
+
+        self.gap_min_us = 0.0
+        """ LCM Type: float """
+        self.gap_max_us = 0.0
+        """ LCM Type: float """
+        self.gap_p99_us = 0.0
+        """ LCM Type: float """
+        self.cum_received = 0
         """
         --- cumulative, since the bridge started -----------------------------
-        LCM Type: int64_t[2]
+        LCM Type: int64_t
         """
 
-        self.cum_missed = [ 0 for dim0 in range(2) ]
-        """ LCM Type: int64_t[2] """
-        self.cum_loss_rate = [ 0.0 for dim0 in range(2) ]
-        """ LCM Type: float[2] """
-        self.burst_hist = [ [ 0 for dim1 in range(5) ] for dim0 in range(2) ]
-        """ LCM Type: int64_t[2][5] """
-        self.cum_missed_seq = [ 0 for dim0 in range(2) ]
-        """
-        runs of 1, 2, 3, 4 and 5-or-more missed polls
-        --- cross-checks and stream health -----------------------------------
-        cum_missed_seq counts the same loss using the PTX sequence numbers rather
-        than the receive gaps. The two should agree; a divergence means either the
-        polling interval is not what tx_interval_us claims or a transmitter reset.
-        LCM Type: int64_t[2]
-        """
-
-        self.cum_ambiguous_gaps = [ 0 for dim0 in range(2) ]
-        """ LCM Type: int64_t[2] """
-        self.prx_rx_count = [ 0 for dim0 in range(2) ]
-        """
-        ambiguous gaps over the whole run
-        LCM Type: int64_t[2]
-        """
-
-        self.prx_missed_count = [ 0 for dim0 in range(2) ]
-        """
-        counters computed on the PRX itself
-        LCM Type: int64_t[2]
-        """
-
-        self.prx_dropped_records = 0
+        self.cum_missed = 0
         """ LCM Type: int64_t """
+        self.cum_expected = 0
+        """ LCM Type: int64_t """
+        self.cum_loss_rate = 0.0
+        """ LCM Type: float """
+        self.cum_ambiguous_gaps = 0
+        """ LCM Type: int64_t """
+        self.cum_outages = 0
+        """ LCM Type: int64_t """
+        self.longest_gap_us = 0
+        """ LCM Type: int64_t """
+        self.burst_hist = [ 0 for dim0 in range(8) ]
+        """ LCM Type: int64_t[8] """
+        self.coverage = 0.0
+        """
+        runs of 1..7 and 8-or-more missed slots
+        --- stream integrity -------------------------------------------------
+        The gaps are the only record of time passing, so anything the receiver
+        fails to print disappears silently. Coverage is the observed gaps divided
+        by the elapsed time: 1.0 means every line is getting through, and less
+        than that means the RTT buffer is overflowing and the loss rate is being
+        measured over only part of the run.
+        LCM Type: float
+        """
+
+        self.cum_coverage = 0.0
+        """ LCM Type: float """
         self.host_parse_errors = 0
+        """ LCM Type: int64_t """
+        self.lines_skipped = 0
+        """ LCM Type: int64_t """
+        self.have_pipe_ids = 0
         """
-        records the PRX could not push over RTT
-        LCM Type: int64_t
-        """
-
-        self.host_resyncs = 0
-        """
-        malformed bytes seen by the host framer
-        LCM Type: int64_t
-        """
-
-        self.prx_resync_count = 0
-        """
-        times the framer had to hunt for alignment
-        LCM Type: int64_t
+        --- per foot ---------------------------------------------------------
+        Index 0 is ESB pipe 0 and index 1 is pipe 1. Which foot that is comes from
+        how each transmitter was flashed. Zero if the firmware stops printing the
+        pipe id, in which case only the aggregate fields above are meaningful.
+        LCM Type: int8_t
         """
 
+        self.other_pipe_received = 0
+        """ LCM Type: int64_t """
+        self.pipe_up = [ 0 for dim0 in range(2) ]
+        """
+        packets on a pipe above 1, link-counted only
+        LCM Type: int8_t[2]
+        """
+
+        self.pipe_age_us = [ 0.0 for dim0 in range(2) ]
+        """ LCM Type: float[2] """
+        self.pipe_received = [ 0 for dim0 in range(2) ]
+        """
+        windowed, since the previous message
+        LCM Type: int32_t[2]
+        """
+
+        self.pipe_missed = [ 0 for dim0 in range(2) ]
+        """ LCM Type: int32_t[2] """
+        self.pipe_expected = [ 0 for dim0 in range(2) ]
+        """ LCM Type: int32_t[2] """
+        self.pipe_loss_rate = [ 0.0 for dim0 in range(2) ]
+        """ LCM Type: float[2] """
+        self.pipe_max_burst = [ 0 for dim0 in range(2) ]
+        """ LCM Type: int32_t[2] """
+        self.pipe_ambiguous_gaps = [ 0 for dim0 in range(2) ]
+        """ LCM Type: int32_t[2] """
+        self.pipe_gap_mean_us = [ 0.0 for dim0 in range(2) ]
+        """ LCM Type: float[2] """
+        self.pipe_gap_min_us = [ 0.0 for dim0 in range(2) ]
+        """
+        that transmitter's own inter-packet gap
+        LCM Type: float[2]
+        """
+
+        self.pipe_gap_max_us = [ 0.0 for dim0 in range(2) ]
+        """ LCM Type: float[2] """
+        self.pipe_gap_p99_us = [ 0.0 for dim0 in range(2) ]
+        """ LCM Type: float[2] """
+        self.pipe_cum_received = [ 0 for dim0 in range(2) ]
+        """
+        cumulative, since the bridge started
+        LCM Type: int64_t[2]
+        """
+
+        self.pipe_cum_missed = [ 0 for dim0 in range(2) ]
+        """ LCM Type: int64_t[2] """
+        self.pipe_cum_expected = [ 0 for dim0 in range(2) ]
+        """ LCM Type: int64_t[2] """
+        self.pipe_cum_loss_rate = [ 0.0 for dim0 in range(2) ]
+        """ LCM Type: float[2] """
+        self.pipe_cum_ambiguous_gaps = [ 0 for dim0 in range(2) ]
+        """ LCM Type: int64_t[2] """
+        self.pipe_longest_gap_us = [ 0 for dim0 in range(2) ]
+        """ LCM Type: int64_t[2] """
+        self.pipe_open_missed = [ 0 for dim0 in range(2) ]
+        """
+        Polls missed in the gap still open at this message, i.e. since that foot's
+        last packet. Already included in pipe_cum_missed. Without it a foot that
+        goes off the air freezes its loss rate instead of climbing toward 100%.
+        LCM Type: int64_t[2]
+        """
+
+        self.pipe_cum_loss_rate_events = [ 0.0 for dim0 in range(2) ]
+        """
+        Loss with a dropout counted once rather than once per poll inside it. A
+        single 42 s outage is 84,800 missed polls and swamps every ordinary drop.
+        LCM Type: float[2]
+        """
+
+        self.pipe_cum_outages = [ 0 for dim0 in range(2) ]
+        """ LCM Type: int64_t[2] """
+        self.pipe_cum_duplicates = [ 0 for dim0 in range(2) ]
+        """
+        Gaps shorter than one poll: the same packet delivered twice, which a sensor
+        cannot produce on its own.
+        LCM Type: int64_t[2]
+        """
+
+        self.pipe_rate_hz = [ 0.0 for dim0 in range(2) ]
+        """ LCM Type: float[2] """
+        self.pipe_burst_hist = [ [ 0 for dim1 in range(8) ] for dim0 in range(2) ]
+        """ LCM Type: int64_t[2][8] """
         self.ctrl_last_mono_utime = 0
         """
-        transmitter restarts seen by the PRX
         --- controller alignment ---------------------------------------------
-        The bridge subscribes to one controller channel purely to timestamp it on
-        the same monotonic clock as the radio data. ctrl_last_mono_utime is when
-        the most recent controller message arrived, which pins the controller
-        sample stream to the PRX time base without the controller doing anything.
+        The bridge timestamps one controller channel on its own clock, which pins
+        the controller's sample stream to the radio time base without the
+        controller publishing anything extra.
         LCM Type: int64_t
         """
 
@@ -237,35 +324,35 @@ class wireless_contact_stats_lcmt(object):
         return buf.getvalue()
 
     def _encode_one(self, buf):
-        buf.write(struct.pack(">qqqqffi", self.host_utime, self.host_mono_utime, self.prx_utime, self.prx_host_offset_us, self.prx_host_drift_ppm, self.window_s, self.tx_interval_us))
-        buf.write(struct.pack('>2b', *self.link_up[:2]))
-        buf.write(struct.pack('>2i', *self.seq[:2]))
-        buf.write(struct.pack('>2b', *self.contact[:2]))
-        buf.write(struct.pack('>2f', *self.age_us[:2]))
-        buf.write(struct.pack('>2i', *self.received[:2]))
-        buf.write(struct.pack('>2i', *self.missed[:2]))
-        buf.write(struct.pack('>2i', *self.expected[:2]))
-        buf.write(struct.pack('>2f', *self.loss_rate[:2]))
-        buf.write(struct.pack('>2i', *self.max_burst[:2]))
-        buf.write(struct.pack('>2i', *self.ambiguous_gaps[:2]))
-        buf.write(struct.pack('>2f', *self.interval_mean_us[:2]))
-        buf.write(struct.pack('>2f', *self.interval_min_us[:2]))
-        buf.write(struct.pack('>2f', *self.interval_max_us[:2]))
-        buf.write(struct.pack('>2f', *self.interval_p99_us[:2]))
-        buf.write(struct.pack('>2f', *self.latency_mean_us[:2]))
-        buf.write(struct.pack('>2f', *self.latency_min_us[:2]))
-        buf.write(struct.pack('>2f', *self.latency_max_us[:2]))
-        buf.write(struct.pack('>2f', *self.latency_p99_us[:2]))
-        buf.write(struct.pack('>2q', *self.cum_received[:2]))
-        buf.write(struct.pack('>2q', *self.cum_missed[:2]))
-        buf.write(struct.pack('>2f', *self.cum_loss_rate[:2]))
+        buf.write(struct.pack(">qqqqffifibbibfiiifiiiffffqqqfqqq", self.host_utime, self.host_mono_utime, self.prx_utime, self.prx_host_offset_us, self.prx_host_drift_ppm, self.window_s, self.tx_interval_us, self.slot_us, self.transmitters, self.slot_locked, self.slot_from_pipe_ids, self.slot_changes, self.link_up, self.age_us, self.received, self.missed, self.expected, self.loss_rate, self.max_burst, self.ambiguous_gaps, self.outages, self.gap_mean_us, self.gap_min_us, self.gap_max_us, self.gap_p99_us, self.cum_received, self.cum_missed, self.cum_expected, self.cum_loss_rate, self.cum_ambiguous_gaps, self.cum_outages, self.longest_gap_us))
+        buf.write(struct.pack('>8q', *self.burst_hist[:8]))
+        buf.write(struct.pack(">ffqqbq", self.coverage, self.cum_coverage, self.host_parse_errors, self.lines_skipped, self.have_pipe_ids, self.other_pipe_received))
+        buf.write(struct.pack('>2b', *self.pipe_up[:2]))
+        buf.write(struct.pack('>2f', *self.pipe_age_us[:2]))
+        buf.write(struct.pack('>2i', *self.pipe_received[:2]))
+        buf.write(struct.pack('>2i', *self.pipe_missed[:2]))
+        buf.write(struct.pack('>2i', *self.pipe_expected[:2]))
+        buf.write(struct.pack('>2f', *self.pipe_loss_rate[:2]))
+        buf.write(struct.pack('>2i', *self.pipe_max_burst[:2]))
+        buf.write(struct.pack('>2i', *self.pipe_ambiguous_gaps[:2]))
+        buf.write(struct.pack('>2f', *self.pipe_gap_mean_us[:2]))
+        buf.write(struct.pack('>2f', *self.pipe_gap_min_us[:2]))
+        buf.write(struct.pack('>2f', *self.pipe_gap_max_us[:2]))
+        buf.write(struct.pack('>2f', *self.pipe_gap_p99_us[:2]))
+        buf.write(struct.pack('>2q', *self.pipe_cum_received[:2]))
+        buf.write(struct.pack('>2q', *self.pipe_cum_missed[:2]))
+        buf.write(struct.pack('>2q', *self.pipe_cum_expected[:2]))
+        buf.write(struct.pack('>2f', *self.pipe_cum_loss_rate[:2]))
+        buf.write(struct.pack('>2q', *self.pipe_cum_ambiguous_gaps[:2]))
+        buf.write(struct.pack('>2q', *self.pipe_longest_gap_us[:2]))
+        buf.write(struct.pack('>2q', *self.pipe_open_missed[:2]))
+        buf.write(struct.pack('>2f', *self.pipe_cum_loss_rate_events[:2]))
+        buf.write(struct.pack('>2q', *self.pipe_cum_outages[:2]))
+        buf.write(struct.pack('>2q', *self.pipe_cum_duplicates[:2]))
+        buf.write(struct.pack('>2f', *self.pipe_rate_hz[:2]))
         for i0 in range(2):
-            buf.write(struct.pack('>5q', *self.burst_hist[i0][:5]))
-        buf.write(struct.pack('>2q', *self.cum_missed_seq[:2]))
-        buf.write(struct.pack('>2q', *self.cum_ambiguous_gaps[:2]))
-        buf.write(struct.pack('>2q', *self.prx_rx_count[:2]))
-        buf.write(struct.pack('>2q', *self.prx_missed_count[:2]))
-        buf.write(struct.pack(">qqqqqq", self.prx_dropped_records, self.host_parse_errors, self.host_resyncs, self.prx_resync_count, self.ctrl_last_mono_utime, self.ctrl_msg_count))
+            buf.write(struct.pack('>8q', *self.pipe_burst_hist[i0][:8]))
+        buf.write(struct.pack(">qq", self.ctrl_last_mono_utime, self.ctrl_msg_count))
 
     @staticmethod
     def decode(data: bytes):
@@ -280,42 +367,42 @@ class wireless_contact_stats_lcmt(object):
     @staticmethod
     def _decode_one(buf):
         self = wireless_contact_stats_lcmt()
-        self.host_utime, self.host_mono_utime, self.prx_utime, self.prx_host_offset_us, self.prx_host_drift_ppm, self.window_s, self.tx_interval_us = struct.unpack(">qqqqffi", buf.read(44))
-        self.link_up = struct.unpack('>2b', buf.read(2))
-        self.seq = struct.unpack('>2i', buf.read(8))
-        self.contact = struct.unpack('>2b', buf.read(2))
-        self.age_us = struct.unpack('>2f', buf.read(8))
-        self.received = struct.unpack('>2i', buf.read(8))
-        self.missed = struct.unpack('>2i', buf.read(8))
-        self.expected = struct.unpack('>2i', buf.read(8))
-        self.loss_rate = struct.unpack('>2f', buf.read(8))
-        self.max_burst = struct.unpack('>2i', buf.read(8))
-        self.ambiguous_gaps = struct.unpack('>2i', buf.read(8))
-        self.interval_mean_us = struct.unpack('>2f', buf.read(8))
-        self.interval_min_us = struct.unpack('>2f', buf.read(8))
-        self.interval_max_us = struct.unpack('>2f', buf.read(8))
-        self.interval_p99_us = struct.unpack('>2f', buf.read(8))
-        self.latency_mean_us = struct.unpack('>2f', buf.read(8))
-        self.latency_min_us = struct.unpack('>2f', buf.read(8))
-        self.latency_max_us = struct.unpack('>2f', buf.read(8))
-        self.latency_p99_us = struct.unpack('>2f', buf.read(8))
-        self.cum_received = struct.unpack('>2q', buf.read(16))
-        self.cum_missed = struct.unpack('>2q', buf.read(16))
-        self.cum_loss_rate = struct.unpack('>2f', buf.read(8))
-        self.burst_hist = []
+        self.host_utime, self.host_mono_utime, self.prx_utime, self.prx_host_offset_us, self.prx_host_drift_ppm, self.window_s, self.tx_interval_us, self.slot_us, self.transmitters, self.slot_locked, self.slot_from_pipe_ids, self.slot_changes, self.link_up, self.age_us, self.received, self.missed, self.expected, self.loss_rate, self.max_burst, self.ambiguous_gaps, self.outages, self.gap_mean_us, self.gap_min_us, self.gap_max_us, self.gap_p99_us, self.cum_received, self.cum_missed, self.cum_expected, self.cum_loss_rate, self.cum_ambiguous_gaps, self.cum_outages, self.longest_gap_us = struct.unpack(">qqqqffifibbibfiiifiiiffffqqqfqqq", buf.read(159))
+        self.burst_hist = struct.unpack('>8q', buf.read(64))
+        self.coverage, self.cum_coverage, self.host_parse_errors, self.lines_skipped, self.have_pipe_ids, self.other_pipe_received = struct.unpack(">ffqqbq", buf.read(33))
+        self.pipe_up = struct.unpack('>2b', buf.read(2))
+        self.pipe_age_us = struct.unpack('>2f', buf.read(8))
+        self.pipe_received = struct.unpack('>2i', buf.read(8))
+        self.pipe_missed = struct.unpack('>2i', buf.read(8))
+        self.pipe_expected = struct.unpack('>2i', buf.read(8))
+        self.pipe_loss_rate = struct.unpack('>2f', buf.read(8))
+        self.pipe_max_burst = struct.unpack('>2i', buf.read(8))
+        self.pipe_ambiguous_gaps = struct.unpack('>2i', buf.read(8))
+        self.pipe_gap_mean_us = struct.unpack('>2f', buf.read(8))
+        self.pipe_gap_min_us = struct.unpack('>2f', buf.read(8))
+        self.pipe_gap_max_us = struct.unpack('>2f', buf.read(8))
+        self.pipe_gap_p99_us = struct.unpack('>2f', buf.read(8))
+        self.pipe_cum_received = struct.unpack('>2q', buf.read(16))
+        self.pipe_cum_missed = struct.unpack('>2q', buf.read(16))
+        self.pipe_cum_expected = struct.unpack('>2q', buf.read(16))
+        self.pipe_cum_loss_rate = struct.unpack('>2f', buf.read(8))
+        self.pipe_cum_ambiguous_gaps = struct.unpack('>2q', buf.read(16))
+        self.pipe_longest_gap_us = struct.unpack('>2q', buf.read(16))
+        self.pipe_open_missed = struct.unpack('>2q', buf.read(16))
+        self.pipe_cum_loss_rate_events = struct.unpack('>2f', buf.read(8))
+        self.pipe_cum_outages = struct.unpack('>2q', buf.read(16))
+        self.pipe_cum_duplicates = struct.unpack('>2q', buf.read(16))
+        self.pipe_rate_hz = struct.unpack('>2f', buf.read(8))
+        self.pipe_burst_hist = []
         for i0 in range(2):
-            self.burst_hist.append(struct.unpack('>5q', buf.read(40)))
-        self.cum_missed_seq = struct.unpack('>2q', buf.read(16))
-        self.cum_ambiguous_gaps = struct.unpack('>2q', buf.read(16))
-        self.prx_rx_count = struct.unpack('>2q', buf.read(16))
-        self.prx_missed_count = struct.unpack('>2q', buf.read(16))
-        self.prx_dropped_records, self.host_parse_errors, self.host_resyncs, self.prx_resync_count, self.ctrl_last_mono_utime, self.ctrl_msg_count = struct.unpack(">qqqqqq", buf.read(48))
+            self.pipe_burst_hist.append(struct.unpack('>8q', buf.read(64)))
+        self.ctrl_last_mono_utime, self.ctrl_msg_count = struct.unpack(">qq", buf.read(16))
         return self
 
     @staticmethod
     def _get_hash_recursive(parents):
         if wireless_contact_stats_lcmt in parents: return 0
-        tmphash = (0x257ba1ad7799947c) & 0xffffffffffffffff
+        tmphash = (0x8215f77eecd90e15) & 0xffffffffffffffff
         tmphash  = (((tmphash<<1)&0xffffffffffffffff) + (tmphash>>63)) & 0xffffffffffffffff
         return tmphash
     _packed_fingerprint = None

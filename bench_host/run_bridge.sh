@@ -11,10 +11,27 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
+# The robot's LCM Python bindings were installed under an older interpreter and
+# left behind by a python upgrade: on daros-UPX-MTL01 they sit in
+# /usr/local/lib/python3.10/dist-packages while python3 is 3.12. The extension
+# module there is not ABI-tagged, so it imports fine once the path is on
+# PYTHONPATH. Find it rather than making the operator remember.
 if ! python3 -c "import lcm" 2>/dev/null; then
-    echo "ERROR: the lcm Python module is not importable." >&2
-    echo "       LCM is already a DARoS-Core dependency, so check that you are" >&2
-    echo "       using the same python3 the controller tooling uses." >&2
+    for candidate in /usr/local/lib/python3.*/dist-packages                      /usr/lib/python3/dist-packages; do
+        [ -d "$candidate/lcm" ] || continue
+        if PYTHONPATH="$candidate${PYTHONPATH:+:$PYTHONPATH}"                 python3 -c "import lcm" 2>/dev/null; then
+            export PYTHONPATH="$candidate${PYTHONPATH:+:$PYTHONPATH}"
+            echo "[run_bridge] using the lcm bindings in $candidate"
+            break
+        fi
+    done
+fi
+
+if ! python3 -c "import lcm" 2>/dev/null; then
+    echo "ERROR: the lcm Python module is not importable, and no copy was found" >&2
+    echo "       under /usr/local/lib/python3.*/dist-packages." >&2
+    echo "       LCM itself is a DARoS-Core dependency, so the C++ side is" >&2
+    echo "       present; it is the Python bindings that are missing here." >&2
     exit 1
 fi
 

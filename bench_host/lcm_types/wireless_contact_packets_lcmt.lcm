@@ -1,7 +1,6 @@
 // Per-packet detail for the ESB wireless contact link, published in batches so
-// the log keeps full 2 kHz-per-foot resolution without one LCM message per
-// radio packet. Publishing this is optional; wireless_contact_stats_lcmt alone
-// is enough for loss and latency summaries.
+// the log keeps full resolution without one LCM message per radio packet.
+// Optional: wireless_contact_stats_lcmt alone is enough for loss summaries.
 
 struct wireless_contact_packets_lcmt
 {
@@ -9,12 +8,16 @@ struct wireless_contact_packets_lcmt
   int64_t host_mono_utime;  // robot CLOCK_MONOTONIC at publish, microseconds
   int32_t n;                // number of packets in this batch
 
-  int8_t  pipe[n];          // 0 or 1
-  int32_t seq[n];           // PTX sequence number
-  int64_t t_rx_us[n];       // PRX GRTC receive time, unwrapped
-  int64_t t_host_us[n];     // t_rx_us mapped onto the robot monotonic clock
-  float   interval_us[n];   // gap since the previous packet on the same pipe
-  float   latency_us[n];    // PTX transmit to PRX receive, offset removed
-  int16_t missed_before[n]; // polling intervals missed just before this packet
-  int8_t  contact[n];       // contact bitmask from the foot sensor
+  int64_t t_prx_us[n];      // receiver clock, the gaps accumulated from zero
+  int64_t t_host_us[n];     // t_prx_us mapped onto the robot monotonic clock
+  int8_t  pipe[n];          // -1 unless the firmware prints a pipe id
+
+  float   gap_us[n];        // the number the receiver printed, any pipe
+  int16_t missed_before[n]; // polling slots missed just before this packet
+
+  // The same two quantities for this packet's transmitter alone, measured
+  // against its own previous packet and the full polling interval. Zero when
+  // the pipe is unknown or this is that transmitter's first packet.
+  float   pipe_gap_us[n];
+  int16_t pipe_missed_before[n];
 }

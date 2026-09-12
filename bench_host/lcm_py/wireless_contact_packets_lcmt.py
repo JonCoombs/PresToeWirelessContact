@@ -10,16 +10,15 @@ import struct
 class wireless_contact_packets_lcmt(object):
     """
     Per-packet detail for the ESB wireless contact link, published in batches so
-    the log keeps full 2 kHz-per-foot resolution without one LCM message per
-    radio packet. Publishing this is optional; wireless_contact_stats_lcmt alone
-    is enough for loss and latency summaries.
+    the log keeps full resolution without one LCM message per radio packet.
+    Optional: wireless_contact_stats_lcmt alone is enough for loss summaries.
     """
 
-    __slots__ = ["host_utime", "host_mono_utime", "n", "pipe", "seq", "t_rx_us", "t_host_us", "interval_us", "latency_us", "missed_before", "contact"]
+    __slots__ = ["host_utime", "host_mono_utime", "n", "t_prx_us", "t_host_us", "pipe", "gap_us", "missed_before", "pipe_gap_us", "pipe_missed_before"]
 
-    __typenames__ = ["int64_t", "int64_t", "int32_t", "int8_t", "int32_t", "int64_t", "int64_t", "float", "float", "int16_t", "int8_t"]
+    __typenames__ = ["int64_t", "int64_t", "int32_t", "int64_t", "int64_t", "int8_t", "float", "int16_t", "float", "int16_t"]
 
-    __dimensions__ = [None, None, None, ["n"], ["n"], ["n"], ["n"], ["n"], ["n"], ["n"], ["n"]]
+    __dimensions__ = [None, None, None, ["n"], ["n"], ["n"], ["n"], ["n"], ["n"], ["n"]]
 
     def __init__(self):
         self.host_utime = 0
@@ -36,54 +35,47 @@ class wireless_contact_packets_lcmt(object):
         LCM Type: int32_t
         """
 
-        self.pipe = []
+        self.t_prx_us = []
         """
         number of packets in this batch
-        LCM Type: int8_t[n]
-        """
-
-        self.seq = []
-        """
-        0 or 1
-        LCM Type: int32_t[n]
-        """
-
-        self.t_rx_us = []
-        """
-        PTX sequence number
         LCM Type: int64_t[n]
         """
 
         self.t_host_us = []
         """
-        PRX GRTC receive time, unwrapped
+        receiver clock, the gaps accumulated from zero
         LCM Type: int64_t[n]
         """
 
-        self.interval_us = []
+        self.pipe = []
         """
-        t_rx_us mapped onto the robot monotonic clock
-        LCM Type: float[n]
+        t_prx_us mapped onto the robot monotonic clock
+        LCM Type: int8_t[n]
         """
 
-        self.latency_us = []
+        self.gap_us = []
         """
-        gap since the previous packet on the same pipe
+        -1 unless the firmware prints a pipe id
         LCM Type: float[n]
         """
 
         self.missed_before = []
         """
-        PTX transmit to PRX receive, offset removed
+        the number the receiver printed, any pipe
         LCM Type: int16_t[n]
         """
 
-        self.contact = []
+        self.pipe_gap_us = []
         """
-        polling intervals missed just before this packet
-        LCM Type: int8_t[n]
+        polling slots missed just before this packet
+        The same two quantities for this packet's transmitter alone, measured
+        against its own previous packet and the full polling interval. Zero when
+        the pipe is unknown or this is that transmitter's first packet.
+        LCM Type: float[n]
         """
 
+        self.pipe_missed_before = []
+        """ LCM Type: int16_t[n] """
 
     def encode(self):
         buf = BytesIO()
@@ -93,14 +85,13 @@ class wireless_contact_packets_lcmt(object):
 
     def _encode_one(self, buf):
         buf.write(struct.pack(">qqi", self.host_utime, self.host_mono_utime, self.n))
-        buf.write(struct.pack('>%db' % self.n, *self.pipe[:self.n]))
-        buf.write(struct.pack('>%di' % self.n, *self.seq[:self.n]))
-        buf.write(struct.pack('>%dq' % self.n, *self.t_rx_us[:self.n]))
+        buf.write(struct.pack('>%dq' % self.n, *self.t_prx_us[:self.n]))
         buf.write(struct.pack('>%dq' % self.n, *self.t_host_us[:self.n]))
-        buf.write(struct.pack('>%df' % self.n, *self.interval_us[:self.n]))
-        buf.write(struct.pack('>%df' % self.n, *self.latency_us[:self.n]))
+        buf.write(struct.pack('>%db' % self.n, *self.pipe[:self.n]))
+        buf.write(struct.pack('>%df' % self.n, *self.gap_us[:self.n]))
         buf.write(struct.pack('>%dh' % self.n, *self.missed_before[:self.n]))
-        buf.write(struct.pack('>%db' % self.n, *self.contact[:self.n]))
+        buf.write(struct.pack('>%df' % self.n, *self.pipe_gap_us[:self.n]))
+        buf.write(struct.pack('>%dh' % self.n, *self.pipe_missed_before[:self.n]))
 
     @staticmethod
     def decode(data: bytes):
@@ -116,20 +107,19 @@ class wireless_contact_packets_lcmt(object):
     def _decode_one(buf):
         self = wireless_contact_packets_lcmt()
         self.host_utime, self.host_mono_utime, self.n = struct.unpack(">qqi", buf.read(20))
-        self.pipe = struct.unpack('>%db' % self.n, buf.read(self.n))
-        self.seq = struct.unpack('>%di' % self.n, buf.read(self.n * 4))
-        self.t_rx_us = struct.unpack('>%dq' % self.n, buf.read(self.n * 8))
+        self.t_prx_us = struct.unpack('>%dq' % self.n, buf.read(self.n * 8))
         self.t_host_us = struct.unpack('>%dq' % self.n, buf.read(self.n * 8))
-        self.interval_us = struct.unpack('>%df' % self.n, buf.read(self.n * 4))
-        self.latency_us = struct.unpack('>%df' % self.n, buf.read(self.n * 4))
+        self.pipe = struct.unpack('>%db' % self.n, buf.read(self.n))
+        self.gap_us = struct.unpack('>%df' % self.n, buf.read(self.n * 4))
         self.missed_before = struct.unpack('>%dh' % self.n, buf.read(self.n * 2))
-        self.contact = struct.unpack('>%db' % self.n, buf.read(self.n))
+        self.pipe_gap_us = struct.unpack('>%df' % self.n, buf.read(self.n * 4))
+        self.pipe_missed_before = struct.unpack('>%dh' % self.n, buf.read(self.n * 2))
         return self
 
     @staticmethod
     def _get_hash_recursive(parents):
         if wireless_contact_packets_lcmt in parents: return 0
-        tmphash = (0x288434bbf3e9b863) & 0xffffffffffffffff
+        tmphash = (0x1c275eea19a8a107) & 0xffffffffffffffff
         tmphash  = (((tmphash<<1)&0xffffffffffffffff) + (tmphash>>63)) & 0xffffffffffffffff
         return tmphash
     _packed_fingerprint = None

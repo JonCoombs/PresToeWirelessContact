@@ -1,15 +1,15 @@
-"""Byte sources for the PRX record stream.
+"""Byte sources for the PRX output stream.
 
-The PRX is an nRF54L15DK attached to the robot computer over USB, so the
-records come back over SEGGER RTT. Three RTT backends are supported because
-which one is usable depends on what is installed on the robot:
+The PRX is an nRF54L15DK attached to the robot computer over USB, so its
+output comes back over SEGGER RTT. Three RTT backends are supported
+because which one is usable depends on what is installed on the robot:
 
   pylink     the J-Link SDK through pylink-square. Lowest latency, reads any
              RTT channel, no subprocess. Preferred when importable.
   telnet     J-Link Commander with its RTT telnet server. No extra Python
              dependency, but it only serves RTT channel 0.
   rttlogger  JLinkRTTLogger writing into a FIFO. Last resort: it buffers, so
-             records arrive in bursts.
+             lines arrive in bursts.
 
 Plus three backends that need no hardware at all: a serial port, replay of a
 raw capture, and a synthetic generator for dry runs.
@@ -17,25 +17,20 @@ raw capture, and a synthetic generator for dry runs.
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import os
 import random
 import select
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
 import time
 from typing import Optional
 
-from .records import (
-    NUM_PIPES,
-    PacketRecord,
-    SummaryRecord,
-    TX_INTERVAL_US,
-    encode_packet_record,
-    encode_summary_record,
-)
+from .gapstream import NUM_PIPES, TX_INTERVAL_US, GapSample, format_gap_line
 
 DEFAULT_DEVICE = "nRF54L15_M33"
 DEFAULT_SPEED_KHZ = 8000
@@ -48,6 +43,9 @@ class SourceError(RuntimeError):
 
 class ByteSource:
     name = "base"
+    # False when the source delivers faster than real time, which makes any
+    # comparison against the host clock meaningless.
+    realtime = True
 
     def read(self, timeout: float) -> bytes:
         raise NotImplementedError
@@ -112,6 +110,42 @@ class PylinkRTTSource(ByteSource):
         return f"{self.name} device={self._device} channel={self._channel}"
 
 
+def _die_with_parent():
+    """Ask the kernel to SIGTERM this child when its parent goes away.
+
+    Normal teardown kills the J-Link process, but it cannot run if the bridge
+    itself is SIGKILLed or its terminal disappears. The orphan then keeps both
+    the debug probe and the telnet port, and every later run fails at startup
+    with a connection that closes immediately. Seen on the robot, where a
+    JLinkExe from a killed session blocked the next three attempts.
+    """
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        libc.prctl(1, signal.SIGTERM)   # PR_SET_PDEATHSIG
+    except Exception:  # noqa: BLE001 - best effort, never block the spawn
+        pass
+
+
+def _port_holder(port: int) -> Optional[str]:
+    """Describe whatever is already listening on the RTT telnet port."""
+    try:
+        with socket.socket() as probe:
+            probe.settimeout(0.5)
+            if probe.connect_ex(("127.0.0.1", port)) != 0:
+                return None
+    except OSError:
+        return None
+    try:
+        out = subprocess.run(["ss", "-ltnp"], capture_output=True, text=True,
+                             timeout=3).stdout
+        for line in out.splitlines():
+            if f":{port} " in line and "pid=" in line:
+                return line.split("users:")[-1].strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "another process"
+
+
 class _ChildProcessSource(ByteSource):
     """Shared teardown for the backends that drive a J-Link executable."""
 
@@ -132,6 +166,7 @@ class _ChildProcessSource(ByteSource):
             stdin=subprocess.PIPE,
             stdout=self._logfile,
             stderr=subprocess.STDOUT,
+            preexec_fn=_die_with_parent,
         )
         return self._proc
 
@@ -176,6 +211,13 @@ class TelnetRTTSource(_ChildProcessSource):
                 "pylink backend for other channels"
             )
 
+        holder = _port_holder(port)
+        if holder is not None:
+            raise SourceError(
+                f"port {port} is already held by {holder}. That is almost "
+                "certainly a J-Link left behind by an earlier run, and it still "
+                "owns the debug probe. Kill it (pkill JLinkExe) and try again.")
+
         argv = [
             "JLinkExe", "-NoGui", "1", "-ExitOnError", "1", "-AutoConnect", "1",
             "-Device", device, "-If", "SWD", "-Speed", str(speed_khz),
@@ -206,8 +248,56 @@ class TelnetRTTSource(_ChildProcessSource):
         self._sock.setblocking(False)
         self._device = device
         self._port = port
+        self._pending = b""
+        self._settle()
+
+    def _settle(self) -> None:
+        """Confirm the target really attached before calling this usable.
+
+        The telnet server comes up as soon as J-Link Commander starts, so
+        connecting to it proves nothing: on a failed SWD attach the process
+        exits a moment later and takes the connection with it. Waiting for
+        actual target output turns that into a construction failure, which the
+        caller can retry, instead of a read failure part way into a run.
+        """
+        banner_allowance = 512
+        deadline = time.monotonic() + 8.0
+        received = bytearray()
+
+        while time.monotonic() < deadline:
+            if self._proc is not None and self._proc.poll() is not None:
+                self.close()
+                raise SourceError(
+                    "J-Link exited right after connecting, which means it "
+                    f"could not attach to the target; see {self._log_path}")
+            ready, _, _ = select.select([self._sock], [], [], 0.25)
+            if not ready:
+                continue
+            try:
+                chunk = self._sock.recv(65536)
+            except BlockingIOError:
+                continue
+            if chunk == b"":
+                self.close()
+                raise SourceError(
+                    "the J-Link RTT telnet connection closed during startup; "
+                    f"see {self._log_path}")
+            received += chunk
+            if len(received) > banner_allowance:
+                self._pending = bytes(received)
+                return
+
+        self._pending = bytes(received)
+        if not received:
+            self.close()
+            raise SourceError(
+                "connected to the RTT telnet server but the target sent "
+                f"nothing; see {self._log_path}")
 
     def read(self, timeout: float) -> bytes:
+        if self._pending:
+            data, self._pending = self._pending, b""
+            return data
         ready, _, _ = select.select([self._sock], [], [], timeout)
         if not ready:
             self._check_alive()
@@ -324,6 +414,7 @@ class FileSource(ByteSource):
         self._path = path
         self._fh = open(path, "rb")
         self._realtime = realtime
+        self.realtime = realtime
         self._chunk = max(64, int(bytes_per_second / 100.0))
         self.exhausted = False
 
@@ -343,34 +434,30 @@ class FileSource(ByteSource):
 
 
 class SimulatedSource(ByteSource):
-    """Synthetic PRX stream, for exercising the pipeline without hardware.
+    """Synthetic receiver output, for exercising the pipeline without hardware.
 
-    Reproduces the real timing: two pipes half an interval apart, each polling
-    once per interval, with a configurable independent loss probability and a
-    summary record at the same rate the firmware emits one.
+    Reproduces what the firmware prints: the receiver keeps a last_time PER
+    PIPE, so a pipe-N line carries the microseconds since pipe N's OWN previous
+    packet. A healthy pair therefore prints 500 on every line whichever pipe it
+    is on, and a sensor that drops a poll prints 1000 on its next line without
+    disturbing the other.
     """
 
     name = "sim"
 
-    def __init__(self, loss_rate: float = 0.01, jitter_us: float = 8.0,
-                 latency_us: float = 70.0, seed: Optional[int] = None,
-                 summary_period_s: float = 0.1) -> None:
+    def __init__(self, loss_rate: float = 0.01, jitter_us: float = 4.0,
+                 seed: Optional[int] = None, transmitters: int = 2,
+                 emit_pipe: bool = True) -> None:
         self._rng = random.Random(seed)
         self._loss = loss_rate
         self._jitter = jitter_us
-        self._latency = latency_us
-        self._summary_period_us = summary_period_s * 1e6
+        self._emit_pipe = emit_pipe
+        self._transmitters = max(1, min(transmitters, 4))
 
         self._t0_mono = time.monotonic()
-        self._prx_epoch = self._rng.randrange(0, 1 << 32)
-        self._tx_epoch = [self._rng.randrange(0, 1 << 32) for _ in range(NUM_PIPES)]
-        self._next_slot = [0, TX_INTERVAL_US // 2]
-        self._seq = [0] * NUM_PIPES
-        self._rx_count = [0] * NUM_PIPES
-        self._missed = [0] * NUM_PIPES
-        self._summary_seq = 0
-        self._next_summary_us = self._summary_period_us
-        self._contact = [0] * NUM_PIPES
+        step = TX_INTERVAL_US / self._transmitters
+        self._next_slot = [i * step for i in range(self._transmitters)]
+        self._pipe_last: dict = {}
 
     def read(self, timeout: float) -> bytes:
         time.sleep(min(timeout, 0.005))
@@ -378,57 +465,55 @@ class SimulatedSource(ByteSource):
         out = bytearray()
 
         while True:
-            pipe = min(range(NUM_PIPES), key=lambda p: self._next_slot[p])
+            pipe = min(range(self._transmitters), key=lambda p: self._next_slot[p])
             slot = self._next_slot[pipe]
             if slot > now_us:
                 break
             self._next_slot[pipe] = slot + TX_INTERVAL_US
 
-            seq = self._seq[pipe]
-            self._seq[pipe] = (seq + 1) & 0xFFFF
             if self._rng.random() < self._loss:
-                self._missed[pipe] += 1
                 continue
 
-            self._rx_count[pipe] += 1
-            if self._rng.random() < 0.002:
-                self._contact[pipe] ^= 0x01
+            t_rx = slot + abs(self._rng.gauss(0.0, self._jitter))
+            previous = self._pipe_last.get(pipe)
+            if previous is None:
+                # The firmware's first line on a pipe is measured from a counter
+                # that started at zero, so it is a huge meaningless number.
+                self._pipe_last[pipe] = t_rx
+                out += format_gap_line(GapSample(
+                    int(t_rx) + 1_000_000, pipe if self._emit_pipe else -1))
+                continue
 
-            jitter = self._rng.gauss(0.0, self._jitter)
-            t_rx = int(self._prx_epoch + slot + self._latency + max(0.0, jitter))
-            t_tx = int(self._tx_epoch[pipe] + slot)
-            out += encode_packet_record(PacketRecord(
-                pipe=pipe, seq=seq, t_rx_us=t_rx & 0xFFFFFFFF,
-                t_tx_us=t_tx & 0xFFFFFFFF, dropped=0,
-                contact=self._contact[pipe],
-            ))
-
-        while self._next_summary_us <= now_us:
-            out += encode_summary_record(SummaryRecord(
-                summary_seq=self._summary_seq & 0xFFFF,
-                t_us=int(self._prx_epoch + self._next_summary_us) & 0xFFFFFFFF,
-                rx_count=tuple(self._rx_count),
-                missed_gap=tuple(self._missed),
-                missed_seq=tuple(self._missed),
-                dropped_records=0,
-                resync_count=0,
-            ))
-            self._summary_seq += 1
-            self._next_summary_us += self._summary_period_us
+            gap = int(round(t_rx - previous))
+            self._pipe_last[pipe] = t_rx
+            out += format_gap_line(
+                GapSample(gap, pipe if self._emit_pipe else -1))
 
         return bytes(out)
 
     def describe(self) -> str:
-        return f"{self.name} loss={self._loss:.4f}"
+        return (f"{self.name} loss={self._loss:.4f} "
+                f"transmitters={self._transmitters}"
+                + ("" if self._emit_pipe else ", no pipe ids"))
 
 
 # ---------------------------------------------------------------------------
+def source_is_realtime(args) -> bool:
+    """Whether the configured source delivers at the pace the receiver ran."""
+    spec = args.source
+    if spec.startswith("file:"):
+        return bool(getattr(args, "replay_realtime", False))
+    return True
+
+
 def open_source(args) -> ByteSource:
     """Build the source the command line asked for, with RTT auto-selection."""
     spec = args.source
 
     if spec == "sim":
-        return SimulatedSource(loss_rate=args.sim_loss, seed=args.sim_seed)
+        return SimulatedSource(loss_rate=args.sim_loss, seed=args.sim_seed,
+                               transmitters=max(1, args.sim_transmitters),
+                               emit_pipe=args.sim_pipe_ids)
     if spec.startswith("file:"):
         return FileSource(spec[len("file:"):], realtime=args.replay_realtime)
     if spec.startswith("serial:"):
@@ -440,21 +525,36 @@ def open_source(args) -> ByteSource:
     if args.rtt_backend != "auto":
         backends = [args.rtt_backend]
 
+    # Attaching to the target over SWD fails intermittently: observed roughly
+    # one attempt in three on an nRF54L15DK that was otherwise healthy, with
+    # the probe reporting "Could not connect to the target device" and
+    # succeeding on the next try. Losing an experiment to that is not
+    # acceptable, so each backend gets several attempts.
+    attempts = max(1, getattr(args, "rtt_attach_retries", 3))
     errors = []
     for backend in backends:
-        try:
-            if backend == "pylink":
-                return PylinkRTTSource(args.jlink_device, args.jlink_speed,
-                                       args.rtt_channel, args.jlink_serial)
-            if backend == "telnet":
-                return TelnetRTTSource(args.jlink_device, args.jlink_speed,
-                                       args.rtt_channel, args.jlink_serial,
-                                       args.telnet_port)
-            if backend == "rttlogger":
-                return RTTLoggerSource(args.jlink_device, args.jlink_speed,
-                                       args.rtt_channel, args.jlink_serial)
-            raise SourceError(f"unknown RTT backend '{backend}'")
-        except Exception as exc:  # noqa: BLE001 - report and try the next one
-            errors.append(f"  {backend}: {exc}")
+        for attempt in range(attempts):
+            try:
+                return _open_rtt_backend(backend, args)
+            except SourceError as exc:
+                errors.append(f"  {backend} attempt {attempt + 1}: {exc}")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"  {backend} attempt {attempt + 1}: {exc}")
+            if attempt + 1 < attempts:
+                time.sleep(1.0)
 
     raise SourceError("no usable RTT backend:\n" + "\n".join(errors))
+
+
+def _open_rtt_backend(backend: str, args) -> ByteSource:
+    if backend == "pylink":
+        return PylinkRTTSource(args.jlink_device, args.jlink_speed,
+                               args.rtt_channel, args.jlink_serial)
+    if backend == "telnet":
+        return TelnetRTTSource(args.jlink_device, args.jlink_speed,
+                               args.rtt_channel, args.jlink_serial,
+                               args.telnet_port)
+    if backend == "rttlogger":
+        return RTTLoggerSource(args.jlink_device, args.jlink_speed,
+                               args.rtt_channel, args.jlink_serial)
+    raise SourceError(f"unknown RTT backend '{backend}'")

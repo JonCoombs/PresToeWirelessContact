@@ -1,7 +1,7 @@
 # Wireless contact benchmark: host tooling
 
-Measures how well the ESB link from the two foot sensors holds up while the
-robot is moving, and puts the result in the same log as the controller data.
+Measures how well the ESB link from the foot sensors holds up while the robot
+is moving, and puts the result in the same log as the controller data.
 
 Nothing here touches DARoS-Core. The bridge runs as a separate process on the
 robot computer and publishes on the LCM multicast group the controller already
@@ -21,64 +21,104 @@ itself.
                               analyze_wireless_log.py
 ```
 
+## What the firmware prints
+
+One line per received packet, plain ASCII so it stays readable in the RTT
+viewer: the pipe, then the microseconds since the previous packet the receiver
+saw on any pipe.
+
+```c
+printk("%u %llu\n", rx_payload.pipe, current_time - last_time);
+```
+
+The parser also accepts `<pipe>,<gap>` and `<pipe>:<gap>`, and a bare `<gap>`
+with no pipe, which falls back to link-wide numbers only. Zephyr's boot banner
+and log lines share the same RTT channel; anything that is not a number is
+counted and skipped, so they cost nothing.
+
+The receiver's RTT buffer has to be big enough, in its `prj.conf`:
+
+```
+CONFIG_SEGGER_RTT_BUFFER_SIZE_UP=32768
+```
+
+Two feet polling at 500 us produce about 4000 lines a second, roughly 25 kB/s,
+and the Zephyr default up-buffer of 1024 bytes holds only about 40 ms of that.
+This matters more than it looks: gaps are the only record of time passing, so
+a line the host never receives disappears without a trace. The `coverage`
+field is what exposes it, described below.
+
 ## What gets measured
 
-Each foot transmits once every 500 us. Loss is therefore counted in **missed
-polling intervals**: the gap between two consecutive receptions on the same
-pipe, divided by the polling interval, says how many polls went missing.
+Two counts, answering different questions.
 
-    intervals = round(gap / 500 us)
+**Per foot**, which is what the experiment is about. Each transmitter is
+measured against its own previous packet and the full polling interval, so a
+500 us gap is nominal and 1000 us means that foot missed one poll:
+
+    intervals = round(pipe_gap / tx_interval)
     missed    = intervals - 1
 
-A gap of 500 us is nominal, 1000 us means one missed poll, 1500 us means two.
-Gaps that are not close to a whole number of intervals are counted separately
-as **ambiguous** rather than folded into the loss number, so a broken
-assumption shows up as a number instead of quietly corrupting the result.
+**For the link as a whole**, the same arithmetic against the *slot*, which is
+the spacing between receptions from any transmitter. Two feet interleaved half
+an interval apart give a 250 us slot:
 
-The payload also carries a sequence number, which gives a second, independent
-count of the same loss. The two are reported side by side. They should agree;
-when they do not, the polling interval is not what it is assumed to be, or a
-transmitter restarted mid-run.
+    slot   = tx_interval / transmitters
+    missed = round(gap / slot) - 1
+
+The aggregate view is not the per-foot numbers added up in disguise; it is what
+survives if the pipe id ever stops being printed. A missed slot cannot be
+attributed to a foot from the aggregate stream alone, which is exactly why each
+transmitter needs its own timeline.
+
+Gaps that are not near a whole number of intervals are counted separately as
+**ambiguous** rather than folded into the loss number, so a broken assumption
+shows up as a number instead of quietly corrupting the result.
+
+The number of transmitters comes from counting how many distinct pipes turn up,
+which beats inferring it. Without pipe ids the bridge falls back to the median
+of the first few hundred gaps, the median being right because loss only ever
+makes a gap longer. Either way it reports what it decided and where it got it.
+Override with `--transmitters 2` if you would rather state it.
 
 | Published field | Meaning |
 |---|---|
-| `missed`, `cum_missed` | missed polling intervals, inferred from receive gaps |
-| `loss_rate`, `cum_loss_rate` | missed / (missed + received) |
-| `burst_hist` | how many loss runs were 1, 2, 3, 4 and 5-or-more polls long |
-| `max_burst` | longest consecutive run of missed polls in the window |
-| `interval_*_us` | gap between consecutive receptions on the same pipe |
-| `latency_*_us` | send-to-receive delay above the radio turnaround floor |
-| `age_us` | how stale the newest packet from that foot is |
-| `ambiguous_gaps` | gaps too far from a whole number of intervals to classify |
-| `cum_missed_seq` | the same loss counted from the sequence numbers |
-| `prx_*` | the same counters computed on the PRX itself |
+| `pipe_missed`, `pipe_cum_missed` | polls that foot missed |
+| `pipe_loss_rate`, `pipe_cum_loss_rate` | missed / (missed + received), per foot |
+| `pipe_gap_*_us` | that foot's own inter-packet gap, nominally 500 us |
+| `pipe_burst_hist` | that foot's loss runs of 1 to 7 and 8-or-more polls |
+| `pipe_max_burst`, `pipe_longest_gap_us` | that foot's worst case |
+| `missed`, `cum_missed` | missed slots across the link |
+| `loss_rate`, `cum_loss_rate` | missed / (missed + received), link-wide |
+| `gap_*_us` | the numbers the receiver printed, nominally 250 us |
+| `slot_us`, `transmitters`, `slot_from_pipe_ids` | what the slot was taken to be |
+| `ambiguous_gaps` | gaps too far from a whole number to classify |
+| `outages`, `longest_gap_us` | gaps long enough to read as a dropout |
+| `coverage`, `cum_coverage` | observed gaps over elapsed time |
 
-The `prx_*` counters arrive in a record the receiver sends ten times a second,
-so they trail the host-side counters by up to 100 ms. They are there to stay
-exact when the per-packet stream has holes, not to match packet for packet.
+### The one thing this format cannot do
 
-Index 0 is ESB pipe 0 and index 1 is ESB pipe 1. Which foot each one is comes
-from `CONFIG_ESB_PTX_PIPE` when the transmitters are flashed.
-
-### About the latency number
-
-The PTX and PRX each run their own free-running GRTC counter, with no shared
-time base, so the raw send-to-receive difference is a true delay plus an
-unknown constant. The constant is removed by tracking the lower envelope of
-that difference, which leaves the delay **above the fixed radio turnaround**:
-it reads near zero for a nominal packet and shows the jitter above it. It is
-not an absolute one-way latency, and measuring one would need a wired
-reference between the two boards.
-
-The missed-poll counts do not depend on any of this. They come from the PRX
-clock alone and are exact.
+**It cannot tell a lost packet from a lost line.** There are no sequence
+numbers, so a line the receiver printed but the host never read is invisible.
+Hence `coverage`: the observed gaps divided by the elapsed time. At 1.0 every
+line is getting through and the loss rate covers the whole run. Below that, the
+RTT buffer is overflowing and the loss rate is measured over only the part that
+arrived. Watch this number before trusting a result.
 
 ## Running an experiment
 
-On the robot computer, in its own terminal:
+Copy this directory to the robot once, from the laptop:
 
 ```bash
-cd ~/PresToeWirelessContact/bench_host
+./deploy_to_robot.sh          # rsync to daros@172.16.0.1:~/wireless-bench
+```
+
+It is self-contained: this directory plus a python3 that can import `lcm`.
+Nothing from DARoS-Core, and no build step. Then on the robot, in its own
+terminal:
+
+```bash
+cd ~/wireless-bench
 ./run_bridge.sh
 ```
 
@@ -96,13 +136,49 @@ Useful options:
 
 | Option | Why |
 |---|---|
+| `--transmitters 2` | state the slot instead of inferring it |
+| `--tx-interval-us` | if the firmware polling interval is not 500 us |
 | `--rtt-backend pylink\|telnet\|rttlogger` | force one way of reading RTT |
 | `--rate 200` | publish stats faster than the default 100 Hz |
 | `--no-publish-packets` | aggregated stats only, no per-packet detail |
-| `--raw-capture run.bin` | keep the raw records locally as a backstop |
-| `--source file:run.bin` | reprocess a raw capture offline |
-| `--tx-interval-us` | if the firmware polling interval is changed |
+| `--raw-capture run.txt` | keep the raw lines locally as a backstop |
+| `--source file:run.txt` | reprocess a capture offline |
+| `--replay-realtime` | pace a replay, so its log timeline matches the radio one |
+| `--rtt-attach-retries 3` | how many times to retry a failed SWD attach |
 | `--duration 120` | stop on its own after two minutes |
+| `--scenario-channel ""` | ignore the scenario channel and report the run as one |
+
+## Driving the robot through the scenarios
+
+The experiment itself is a DARoS-Core control mode, `WirelessExpMode`, ctrl mode
+15. It runs the five cases in one take and publishes which one is live on
+`WIRELESS_EXP_SCENARIO`, so the radio log can be cut by scenario afterwards
+rather than by hand:
+
+| id | scenario | what it isolates |
+|---|---|---|
+| 0 | not measuring | idle, moving between postures, or finished |
+| 1 | CrouchPassive | structure and room, no motor current |
+| 2 | StraightPassive | the same, in the other geometry |
+| 3 | CrouchHold | holding current at a fixed geometry |
+| 4 | CycleSlow | the geometry moving |
+| 5 | CycleFast | the same motion, drives working harder |
+
+One scenario per run, chosen in `Configs/wireless_exp.yaml` with `scenario: N`,
+repeated `trials: K` times. Put the robot in the calibration pose, set
+`test_mode_id: 15`, start the bridge and `logexp`, then press the spacebar once:
+the robot ramps smoothly from wherever it is to the scenario's posture, settles,
+and measures. Trials chain by themselves unless `auto_advance` is false, and the
+robot ramps back to its starting pose at the end so the next run can begin
+without re-posing it by hand.
+
+Each trial is its own measurement window, so the analysis lists them separately
+as `CrouchHold #1`, `CrouchHold #2` and so on. A motors-off scenario is re-driven
+to its posture before every window rather than measuring the sag left by the
+last one.
+
+Nothing here depends on that mode. Without it the analysis just reports the run
+as a whole.
 
 ## Reading the log
 
@@ -115,6 +191,22 @@ export DAROS_CORE=~/DARoS-Core     # only read, to decode the controller channel
 That prints a summary, writes `experiment_12_wireless.pdf` beside the log, and
 optionally a CSV with one row per radio packet.
 
+When the scenario channel is in the log, the summary also breaks loss down by
+scenario and the figure gains a bar chart of it, which is the comparison the
+experiment exists to make:
+
+```
+Per scenario
+                       start   length   received   missed      loss   worst gap
+  CrouchHold #1        18.0s    30.0s     118234      241   0.2034%     1004 us
+  CrouchHold #2        68.1s    30.0s     118301      198   0.1671%     1002 us
+  CrouchHold #3       118.2s    30.0s     118199      256   0.2160%     1503 us
+```
+
+The windows come from the ids the control mode published, so they are the
+stretches that were actually being measured. The approach and settle time
+between postures is excluded, because the mode publishes 0 throughout it.
+
 ## How the two streams line up in time
 
 Three layers, each tighter than the last:
@@ -126,17 +218,16 @@ Three layers, each tighter than the last:
 2. **The robot's own clock.** Every published message carries the robot's
    `CLOCK_MONOTONIC` and `CLOCK_REALTIME` at the moment of publishing, so the
    LCM transport delay can be measured and removed instead of assumed.
-3. **The PRX clock.** Packet timestamps come from the PRX's 1 MHz counter. The
-   host reads each record some time after the PRX wrote it, and that delay is
-   never negative, so the lower envelope of the difference is the true offset
-   between the two clocks. The analysis script fits that envelope, including
-   its slope, which is the drift between the two crystals in parts per million.
-   This places each radio packet on the log timeline at microsecond resolution
-   rather than at the resolution of whenever the host happened to read it.
+3. **The receiver's clock.** Accumulating the gaps rebuilds the receiver's own
+   timeline, exactly, as long as coverage holds at 1.0. The host reads each
+   line some time after the receiver printed it, and that delay is never
+   negative, so the lower envelope of the difference is the true offset between
+   the two clocks. The analysis fits that envelope, including its slope, which
+   is the drift between the two crystals in parts per million.
 
 The bridge also timestamps one controller channel on its own clock, published
-as `ctrl_last_mono_utime`. That pins the controller's sample stream directly to
-the radio time base without the controller publishing anything extra. Set
+as `ctrl_last_mono_utime`. That pins the controller's sample stream to the
+radio time base without the controller publishing anything extra. Set
 `--sync-channel ""` to turn it off.
 
 ## Layout
@@ -146,8 +237,9 @@ the radio time base without the controller publishing anything extra. Set
 | `prx_lcm_bridge.py` | the bridge; run this on the robot |
 | `analyze_wireless_log.py` | offline analysis of a logexp log |
 | `run_bridge.sh` | launcher with a couple of environment checks |
-| `wireless_bench/records.py` | record framing, mirrors the firmware wire format |
-| `wireless_bench/linkstats.py` | missed-poll and latency accounting |
+| `deploy_to_robot.sh` | rsync this directory to the robot |
+| `wireless_bench/gapstream.py` | parsing the receiver's ASCII output |
+| `wireless_bench/linkstats.py` | slot detection and missed-slot accounting |
 | `wireless_bench/clocksync.py` | lower-envelope clock fitting |
 | `wireless_bench/sources.py` | RTT, serial, replay and simulated inputs |
 | `lcm_types/*.lcm` | the two published message types |
@@ -165,22 +257,35 @@ shows up in the log and the bridge does not, check that the bridge actually
 started and read its terminal output.
 
 **`no usable RTT backend`.** None of the three ways to reach RTT worked; the
-message lists what each one reported. The usual cause is the SEGGER J-Link
-tools not being installed on the robot computer. `pip install pylink-square`
-gives the best backend if the J-Link shared library is present.
+message lists every attempt. The usual cause is the SEGGER J-Link tools not
+being installed on the robot computer. `pip install pylink-square` gives the
+best backend if the J-Link shared library is present.
 
-**`PRX dropped N records`.** The RTT buffer filled because the host could not
-keep up. Per-packet detail has holes, but the counters the PRX computes itself
-stay exact, and the summary reports both.
+**`could not attach to the target`, repeatedly.** Attaching over SWD fails
+intermittently, so each backend is retried. If every retry fails while the
+probe itself is healthy, the board has got into a state where it will not
+accept a debugger: power-cycle it by unplugging the USB cable. This was
+observed twice on an nRF54L15DK after several attach and detach cycles, and a
+power cycle cleared it both times.
+
+**A replayed capture produces an odd-looking figure.** A full-speed replay
+compresses the log timeline while the packet timeline stays real, so the two
+axes disagree. Pass `--replay-realtime` if you want the figure from a replay
+to look like the live one. The numbers are correct either way.
+
+**Lines arrived but none parsed.** The receiver is printing something other
+than a bare number per packet. Run with `--raw-capture` and look at the file.
+
+**Coverage below 100%.** The receiver is printing lines the host never sees.
+Raise `CONFIG_SEGGER_RTT_BUFFER_SIZE_UP`. Until then the loss rate is measured
+over only the fraction of the run that got through.
 
 **Many ambiguous gaps.** Receive gaps are not landing near whole multiples of
-the polling interval. Either the interval is not 500 us, in which case pass
-`--tx-interval-us`, or a transmitter is not free-running at the rate assumed.
+the slot. Either the polling interval is not what `--tx-interval-us` says, or
+the number of transmitters changed mid-run. The reported slot and median gap
+say which.
 
-**Gap-inferred and sequence-inferred loss disagree.** Almost always a
-transmitter restart. `prx_resync_count` counts those.
-
-**`prx_resync_count` climbing on every packet.** A transmitter is running
-firmware from before the sequence number was added, so its payload carries a
-constant where the sequence should be. The gap-inferred loss is still correct;
-reflash that PTX to get the cross-check back.
+**The slot came out wrong.** It comes from how many distinct pipes appear in
+the first few hundred packets, so a foot that only starts transmitting later is
+not counted. Start the bridge once both feet are up, or pass `--transmitters`
+explicitly. The summary says which source it used.

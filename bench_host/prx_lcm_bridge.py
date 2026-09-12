@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Publish ESB wireless-contact link health on LCM, from the robot computer.
 
-Run this next to the controller, not inside it. It reads the binary record
-stream the PRX board pushes over SEGGER RTT, counts missed polling intervals
-and latency per foot, and publishes the result on the same LCM multicast group
-the controller uses. Anything already logging that group, logexp included,
-picks the data up with no further setup.
+Run this next to the controller, not inside it. It reads the numbers the PRX
+board prints over SEGGER RTT, one per received packet, counts missed polling
+slots, and publishes the result on the same LCM multicast group the controller
+uses. Anything already logging that group, logexp included, picks the data up
+with no further setup.
 
 Typical use on the robot:
 
@@ -34,14 +34,8 @@ sys.path.insert(0, os.path.join(HERE, "lcm_py"))
 import lcm  # noqa: E402
 
 from wireless_bench import sources  # noqa: E402
-from wireless_bench.linkstats import BenchAggregator  # noqa: E402
-from wireless_bench.records import (  # noqa: E402
-    NUM_PIPES,
-    PacketRecord,
-    RecordFramer,
-    SummaryRecord,
-    TX_INTERVAL_US,
-)
+from wireless_bench.gapstream import TX_INTERVAL_US, GapParser  # noqa: E402
+from wireless_bench.linkstats import DEFAULT_OUTAGE_US, GapAggregator  # noqa: E402
 from wireless_contact_packets_lcmt import wireless_contact_packets_lcmt  # noqa: E402
 from wireless_contact_stats_lcmt import wireless_contact_stats_lcmt  # noqa: E402
 
@@ -71,6 +65,9 @@ def build_parser() -> argparse.ArgumentParser:
     src.add_argument("--jlink-serial", default=None,
                      help="J-Link serial number, when more than one is attached")
     src.add_argument("--telnet-port", type=int, default=sources.DEFAULT_TELNET_PORT)
+    src.add_argument("--rtt-attach-retries", type=int, default=3,
+                     help="attaching over SWD fails intermittently; retry each "
+                          "backend this many times before giving up")
     src.add_argument("--baud", type=int, default=1000000,
                      help="baud rate for the serial source")
     src.add_argument("--replay-realtime", action="store_true",
@@ -78,6 +75,12 @@ def build_parser() -> argparse.ArgumentParser:
     src.add_argument("--sim-loss", type=float, default=0.01,
                      help="per-packet loss probability for the simulated source")
     src.add_argument("--sim-seed", type=int, default=None)
+    src.add_argument("--sim-transmitters", type=int, default=2,
+                     help="how many transmitters the simulated source runs")
+    src.add_argument("--sim-no-pipe-ids", dest="sim_pipe_ids",
+                     action="store_false",
+                     help="have the simulated source omit the pipe id, to "
+                          "exercise the aggregate-only path")
 
     out = p.add_argument_group("output")
     out.add_argument("--lcm-url", default=DEFAULT_LCM_URL)
@@ -94,11 +97,24 @@ def build_parser() -> argparse.ArgumentParser:
 
     cfg = p.add_argument_group("measurement")
     cfg.add_argument("--tx-interval-us", type=int, default=TX_INTERVAL_US,
-                     help="nominal PTX polling interval; loss is counted in "
-                          "multiples of this")
-    cfg.add_argument("--gap-tolerance-us", type=float, default=150.0,
-                     help="how far a gap may sit from a whole number of "
-                          "intervals before it is called ambiguous")
+                     help="polling interval of one transmitter")
+    cfg.add_argument("--transmitters", type=int, default=0,
+                     help="how many transmitters are on the air; 0 works it "
+                          "out from the data, which is the default")
+    cfg.add_argument("--tolerance", type=float, default=0.3,
+                     help="how far a gap may sit from a whole number of slots, "
+                          "as a fraction of the slot, before it is called "
+                          "ambiguous")
+    cfg.add_argument("--no-drain", dest="drain", action="store_false",
+                     help="count the RTT backlog that drains at startup instead "
+                          "of discarding it; it predates the run")
+    cfg.add_argument("--coverage-warmup", type=float, default=2.0,
+                     help="host seconds to skip before measuring cumulative "
+                          "coverage, so the initial RTT backlog drain does not "
+                          "count")
+    cfg.add_argument("--outage-us", type=int, default=DEFAULT_OUTAGE_US,
+                     help="gaps at least this long are also reported as "
+                          "dropouts; they are still counted as missed slots")
     cfg.add_argument("--sync-channel", default="prestoebiped_state",
                      help="controller channel to timestamp for alignment; "
                           "empty string disables it")
@@ -146,10 +162,16 @@ class ControllerClock:
 class Bridge:
     def __init__(self, args) -> None:
         self.args = args
-        self.framer = RecordFramer()
-        self.agg = BenchAggregator(
+        self.parser = GapParser()
+        self.agg = GapAggregator(
             tx_interval_us=args.tx_interval_us,
-            gap_tolerance_us=args.gap_tolerance_us,
+            transmitters=args.transmitters,
+            tolerance_fraction=args.tolerance,
+            outage_us=args.outage_us,
+            coverage_warmup_s=args.coverage_warmup,
+            # A faster-than-real-time replay never settles to real time, so the
+            # drain would never end. It has no backlog to drain either.
+            drain_enabled=args.drain and sources.source_is_realtime(args),
         )
         self.lc = lcm.LCM(args.lcm_url)
         self.source = sources.open_source(args)
@@ -159,8 +181,9 @@ class Bridge:
         if args.sync_channel:
             self.ctrl = ControllerClock(args.lcm_url, args.sync_channel)
 
-        self.pending_packets = []
+        self.pending_events = []
         self.messages_published = 0
+        self.last_snapshot = None
         self.bytes_read = 0
         self.running = True
         self._t_start = time.monotonic()
@@ -189,8 +212,10 @@ class Bridge:
                 self.bytes_read += len(data)
                 if self.raw is not None:
                     self.raw.write(data)
-                for record in self.framer.feed(data):
-                    self._on_record(record, now_us)
+                for sample in self.parser.feed(data):
+                    event = self.agg.on_gap(sample, now_us)
+                    if event is not None and self.args.publish_packets:
+                        self.pending_events.append(event)
 
             if now_mono >= next_publish:
                 self._publish(now_us)
@@ -212,87 +237,115 @@ class Bridge:
 
         return 0
 
-    def _on_record(self, record, now_us: float) -> None:
-        if isinstance(record, PacketRecord):
-            sample = self.agg.on_packet(record, now_us)
-            if self.args.publish_packets:
-                self.pending_packets.append(sample)
-        elif isinstance(record, SummaryRecord):
-            self.agg.on_summary(record)
-
     # -- publishing -----------------------------------------------------
     def _publish(self, now_us: float) -> None:
-        snaps = self.agg.snapshot(now_us)
+        snap = self.agg.snapshot(now_us)
         msg = wireless_contact_stats_lcmt()
 
         msg.host_utime = int(time.time() * 1e6)
         msg.host_mono_utime = int(now_us)
-        msg.prx_utime = self.agg.prx_utime
+        msg.prx_utime = self.agg.t_prx_us
         msg.prx_host_offset_us = int(round(self.agg.host_offset_us()))
         msg.prx_host_drift_ppm = self.agg.host_clock.drift_ppm
         msg.window_s = 1.0 / max(self.args.rate, 1e-3)
+
         msg.tx_interval_us = self.args.tx_interval_us
+        msg.slot_us = snap.slot_us
+        msg.transmitters = snap.transmitters
+        msg.slot_locked = 1 if snap.slot_locked else 0
+        msg.slot_from_pipe_ids = 1 if snap.slot_from_pipe_ids else 0
 
-        msg.link_up = [1 if s.link_up else 0 for s in snaps]
-        msg.seq = [s.seq for s in snaps]
-        msg.contact = [s.contact for s in snaps]
-        msg.age_us = [s.age_us for s in snaps]
-        msg.received = [s.received for s in snaps]
-        msg.missed = [s.missed for s in snaps]
-        msg.expected = [s.expected for s in snaps]
-        msg.loss_rate = [s.loss_rate for s in snaps]
-        msg.max_burst = [s.max_burst for s in snaps]
-        msg.ambiguous_gaps = [s.ambiguous_gaps for s in snaps]
-        msg.interval_mean_us = [s.interval_mean_us for s in snaps]
-        msg.interval_min_us = [s.interval_min_us for s in snaps]
-        msg.interval_max_us = [s.interval_max_us for s in snaps]
-        msg.interval_p99_us = [s.interval_p99_us for s in snaps]
-        msg.latency_mean_us = [s.latency_mean_us for s in snaps]
-        msg.latency_min_us = [s.latency_min_us for s in snaps]
-        msg.latency_max_us = [s.latency_max_us for s in snaps]
-        msg.latency_p99_us = [s.latency_p99_us for s in snaps]
-        msg.cum_received = [s.cum_received for s in snaps]
-        msg.cum_missed = [s.cum_missed for s in snaps]
-        msg.cum_loss_rate = [s.cum_loss_rate for s in snaps]
-        msg.burst_hist = [list(s.burst_hist) for s in snaps]
-        msg.cum_missed_seq = [s.cum_missed_seq for s in snaps]
-        msg.cum_ambiguous_gaps = [s.cum_ambiguous_gaps for s in snaps]
+        msg.link_up = 1 if snap.link_up else 0
+        msg.age_us = snap.age_us
 
-        msg.prx_rx_count = list(self.agg.prx_rx_count)
-        msg.prx_missed_count = list(self.agg.prx_missed_count)
-        msg.prx_dropped_records = self.agg.prx_dropped_records
-        msg.prx_resync_count = self.agg.prx_resync_count
-        msg.host_parse_errors = self.framer.parse_errors
-        msg.host_resyncs = self.framer.resyncs
+        msg.received = snap.received
+        msg.missed = snap.missed
+        msg.expected = snap.expected
+        msg.loss_rate = snap.loss_rate
+        msg.max_burst = snap.max_burst
+        msg.ambiguous_gaps = snap.ambiguous_gaps
+        msg.outages = snap.outages
+        msg.gap_mean_us = snap.gap_mean_us
+        msg.gap_min_us = snap.gap_min_us
+        msg.gap_max_us = snap.gap_max_us
+        msg.gap_p99_us = snap.gap_p99_us
+
+        msg.cum_received = snap.cum_received
+        msg.cum_missed = snap.cum_missed
+        msg.cum_expected = snap.cum_expected
+        msg.cum_loss_rate = snap.cum_loss_rate
+        msg.cum_ambiguous_gaps = snap.cum_ambiguous_gaps
+        msg.cum_outages = snap.cum_outages
+        msg.longest_gap_us = snap.longest_gap_us
+        msg.burst_hist = list(snap.burst_hist)
+
+        if self.source.realtime:
+            msg.coverage = snap.coverage
+            msg.cum_coverage = snap.cum_coverage
+        else:
+            # A faster-than-real-time replay has no meaningful coverage.
+            msg.coverage = -1.0
+            msg.cum_coverage = -1.0
+        msg.host_parse_errors = self.parser.parse_errors
+        msg.lines_skipped = self.parser.lines_skipped
+
+        pipes = snap.pipes
+        msg.have_pipe_ids = 1 if snap.have_pipe_ids else 0
+        msg.other_pipe_received = snap.other_pipe_received
+        msg.pipe_up = [1 if p.up else 0 for p in pipes]
+        msg.pipe_age_us = [p.age_us for p in pipes]
+        msg.pipe_received = [p.received for p in pipes]
+        msg.pipe_missed = [p.missed for p in pipes]
+        msg.pipe_expected = [p.expected for p in pipes]
+        msg.pipe_loss_rate = [p.loss_rate for p in pipes]
+        msg.pipe_max_burst = [p.max_burst for p in pipes]
+        msg.pipe_ambiguous_gaps = [p.ambiguous_gaps for p in pipes]
+        msg.pipe_gap_mean_us = [p.gap_mean_us for p in pipes]
+        msg.pipe_gap_min_us = [p.gap_min_us for p in pipes]
+        msg.pipe_gap_max_us = [p.gap_max_us for p in pipes]
+        msg.pipe_gap_p99_us = [p.gap_p99_us for p in pipes]
+        msg.pipe_cum_received = [p.cum_received for p in pipes]
+        msg.pipe_cum_missed = [p.cum_missed for p in pipes]
+        msg.pipe_cum_expected = [p.cum_expected for p in pipes]
+        msg.pipe_cum_loss_rate = [p.cum_loss_rate for p in pipes]
+        msg.pipe_cum_ambiguous_gaps = [p.cum_ambiguous_gaps for p in pipes]
+        msg.pipe_longest_gap_us = [p.longest_gap_us for p in pipes]
+        msg.pipe_open_missed = [p.open_missed for p in pipes]
+        msg.pipe_cum_loss_rate_events = [p.cum_loss_rate_events for p in pipes]
+        msg.pipe_cum_outages = [p.cum_outages for p in pipes]
+        msg.pipe_cum_duplicates = [p.cum_duplicates for p in pipes]
+        msg.pipe_rate_hz = [p.rate_hz for p in pipes]
+        msg.pipe_burst_hist = [list(p.burst_hist) for p in pipes]
 
         msg.ctrl_last_mono_utime = self.ctrl.last_mono_us if self.ctrl else 0
         msg.ctrl_msg_count = self.ctrl.count if self.ctrl else 0
 
         self.lc.publish(self.args.stats_channel, msg.encode())
         self.messages_published += 1
+        self.last_snapshot = snap
 
-        if self.args.publish_packets and self.pending_packets:
+        if self.args.publish_packets and self.pending_events:
             self._publish_packets(now_us)
 
     def _publish_packets(self, now_us: float) -> None:
         batch_limit = max(1, self.args.max_packets_per_message)
-        samples = self.pending_packets
-        self.pending_packets = []
+        events = self.pending_events
+        self.pending_events = []
 
-        for start in range(0, len(samples), batch_limit):
-            chunk = samples[start : start + batch_limit]
+        for start in range(0, len(events), batch_limit):
+            chunk = events[start : start + batch_limit]
             msg = wireless_contact_packets_lcmt()
             msg.host_utime = int(time.time() * 1e6)
             msg.host_mono_utime = int(now_us)
             msg.n = len(chunk)
-            msg.pipe = [s.pipe for s in chunk]
-            msg.seq = [s.seq for s in chunk]
-            msg.t_rx_us = [s.t_rx_us for s in chunk]
-            msg.t_host_us = [s.t_host_us for s in chunk]
-            msg.interval_us = [s.interval_us for s in chunk]
-            msg.latency_us = [s.latency_us for s in chunk]
-            msg.missed_before = [min(s.missed_before, 32767) for s in chunk]
-            msg.contact = [s.contact for s in chunk]
+            msg.t_prx_us = [e.t_prx_us for e in chunk]
+            msg.t_host_us = [e.t_host_us for e in chunk]
+            msg.pipe = [e.pipe for e in chunk]
+            msg.gap_us = [float(e.gap_us) for e in chunk]
+            msg.missed_before = [min(e.missed_before, 32767) for e in chunk]
+            msg.pipe_gap_us = [e.pipe_gap_us for e in chunk]
+            msg.pipe_missed_before = [min(e.pipe_missed_before, 32767)
+                                      for e in chunk]
             self.lc.publish(self.args.packets_channel, msg.encode())
 
     # -- console --------------------------------------------------------
@@ -303,7 +356,10 @@ class Bridge:
               f"{self.args.rate:g} Hz"
               + (f" + {self.args.packets_channel}" if self.args.publish_packets
                  else ""))
-        print(f"[prx-bridge] polling interval: {self.args.tx_interval_us} us")
+        print(f"[prx-bridge] polling interval: {self.args.tx_interval_us} us "
+              "per sensor")
+        print(f"[prx-bridge] a gap longer than {self.args.outage_us} us counts "
+              "as one dropout, not one loss per poll")
         if self.ctrl:
             print(f"[prx-bridge] aligning against controller channel "
                   f"'{self.args.sync_channel}'")
@@ -311,43 +367,105 @@ class Bridge:
 
     def _status(self) -> None:
         elapsed = max(1e-6, time.monotonic() - self._t_start)
-        parts = []
-        for pipe, link in enumerate(self.agg.links):
-            total = link.cum_received + link.cum_missed
-            loss = 100.0 * link.cum_missed / total if total else 0.0
-            parts.append(
-                f"pipe{pipe}: {link.cum_received / elapsed:7.1f} pkt/s "
-                f"loss {loss:6.3f}% ({link.cum_missed} missed)")
-        drops = self.agg.prx_dropped_records
-        suffix = f"  prx-dropped {drops}" if drops else ""
-        print(f"[{elapsed:7.1f}s] " + " | ".join(parts) + suffix, file=sys.stderr)
+        agg = self.agg
+        total = agg.cum_received + agg.cum_missed
+        loss = 100.0 * agg.cum_missed / total if total else 0.0
+        snap = self.last_snapshot
+
+        if agg.have_pipe_ids:
+            parts = []
+            for i, pipe in enumerate(snap.pipes if snap else []):
+                if not pipe.cum_received:
+                    continue
+                tag = "" if pipe.up else " SILENT"
+                parts.append(f"pipe{i} {pipe.rate_hz:4.0f}/s "
+                             f"loss {pipe.cum_loss_rate * 100:5.2f}% "
+                             f"(outage-collapsed {pipe.cum_loss_rate_events * 100:5.2f}%)"
+                             f"{tag}")
+            per_pipe = "  ".join(parts)
+            # The combined number only means anything if the feet take turns.
+            line = f"[{elapsed:7.1f}s] {per_pipe}"
+        else:
+            line = (f"[{elapsed:7.1f}s] {agg.cum_received / elapsed:7.1f} pkt/s  "
+                    f"loss {loss:6.3f}% ({agg.cum_missed} missed polls)")
+        if (snap is not None and self.source.realtime
+                and 0 <= snap.cum_coverage < 0.99):
+            line += f"  COVERAGE {snap.cum_coverage * 100:.1f}%"
+        print(line, file=sys.stderr)
 
     def summary(self) -> None:
         elapsed = max(1e-6, time.monotonic() - self._t_start)
+        agg = self.agg
+        agg.slot.finish()
+        snap = self.agg.snapshot(time.monotonic() * 1e6)
+
         print("")
         print(f"[prx-bridge] ran for {elapsed:.1f} s, "
               f"{self.messages_published} stats messages published")
-        print(f"[prx-bridge] read {self.bytes_read / 1024.0:.1f} kB of records, "
-              f"{self.framer.parse_errors} parse errors, "
-              f"{self.framer.resyncs} resyncs")
-        for pipe in range(NUM_PIPES):
-            link = self.agg.links[pipe]
-            total = link.cum_received + link.cum_missed
-            loss = 100.0 * link.cum_missed / total if total else 0.0
-            print(f"  pipe {pipe}: received {link.cum_received}, "
-                  f"missed {link.cum_missed} polls ({loss:.4f}%), "
-                  f"seq cross-check {link.cum_missed_seq}, "
-                  f"ambiguous gaps {link.cum_ambiguous}")
-            print(f"           loss runs 1/2/3/4/5+: "
-                  + "/".join(str(v) for v in link.burst_hist))
-        if self.agg.last_summary is not None:
-            print(f"  PRX counters: received {list(self.agg.prx_rx_count)}, "
-                  f"missed {list(self.agg.prx_missed_count)}, "
-                  f"records dropped {self.agg.prx_dropped_records}")
-        if self.agg.prx_dropped_records:
-            print("  note: the PRX dropped records because the RTT buffer "
-                  "filled. Per-packet detail has holes; the PRX counters above "
-                  "remain exact.")
+        print(f"[prx-bridge] read {self.bytes_read / 1024.0:.1f} kB, "
+              f"{self.parser.lines_total} numeric lines, "
+              f"{self.parser.lines_skipped} skipped, "
+              f"{self.parser.parse_errors} malformed")
+
+        if not agg.cum_received:
+            self._diagnose()
+            return
+
+        pipes = [p for p in snap.pipes if p.cum_received]
+        if not pipes and not snap.have_pipe_ids:
+            print(f"  one stream, no pipe ids: received {snap.cum_received}, "
+                  f"missed {snap.cum_missed} polls "
+                  f"({snap.cum_loss_rate * 100:.4f}%)")
+        else:
+            print(f"  {self.args.tx_interval_us} us polling interval per sensor")
+            print("")
+            print(f"  {'':7}{'received':>10}{'rate':>8}{'loss':>9}"
+                  f"{'loss, outage':>14}{'outages':>9}{'dupes':>8}{'worst gap':>13}")
+            print(f"  {'':7}{'':>10}{'pkt/s':>8}{'':>9}{'= 1 event':>14}"
+                  f"{'':>9}{'':>8}{'':>13}")
+            for idx, pipe in enumerate(snap.pipes):
+                if not pipe.cum_received:
+                    continue
+                mark = "" if pipe.up else "  SILENT"
+                print(f"  pipe {idx}{pipe.cum_received:>10}{pipe.rate_hz:>8.0f}"
+                      f"{pipe.cum_loss_rate * 100:>8.2f}%"
+                      f"{pipe.cum_loss_rate_events * 100:>13.2f}%"
+                      f"{pipe.cum_outages:>9}{pipe.cum_duplicates:>8}"
+                      f"{pipe.longest_gap_us / 1000.0:>10.1f} ms{mark}")
+                print(f"  {'':7}loss runs 1/2/3/4/5/6/7/8+: "
+                      + "/".join(str(v) for v in pipe.burst_hist))
+            if snap.other_pipe_received:
+                print(f"  {snap.other_pipe_received} packets on a pipe above 1")
+        print("")
+        print(f"  loss counts every poll inside a gap. loss-outage counts a gap"
+              f" longer than {self.args.outage_us} us as one dropout instead,"
+              f" so a single long break does not swamp the number.")
+        print(f"  dupes are gaps shorter than one poll: the same packet"
+              f" delivered twice, which no sensor can produce on its own.")
+
+        if self.source.realtime and 0 <= snap.cum_coverage < 0.99:
+            print("")
+            print("  Coverage below 100% means the receiver is printing lines "
+                  "the host never sees, because the RTT buffer is overflowing. "
+                  "The loss rate above is measured over only the part of the "
+                  "run that got through. Raise CONFIG_SEGGER_RTT_BUFFER_SIZE_UP "
+                  "in the receiver's prj.conf.")
+        if snap.cum_ambiguous_gaps > snap.cum_received * 0.02:
+            print("")
+            print("  Many gaps are not near a whole number of slots. Either "
+                  "the polling interval is not what --tx-interval-us says, or "
+                  "the number of transmitters changed during the run.")
+
+    def _diagnose(self) -> None:
+        print("")
+        if self.parser.lines_total == 0:
+            print("  Nothing arrived at all. Check the J-Link connection and "
+                  "that the receiver is running and printing.")
+        else:
+            print(f"  {self.parser.lines_total} lines arrived but none parsed "
+                  "as a gap. The receiver should print \"<pipe> <gap>\" per "
+                  "received packet. Run with --raw-capture and look at the "
+                  "file to see what it is actually sending.")
 
     def close(self) -> None:
         if self.ctrl:
