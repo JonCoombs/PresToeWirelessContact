@@ -31,19 +31,12 @@
 
 #include <zephyr/sys/crc.h> // For crc32_ieee(), used to checksum the payload's data bytes
 
-#include "esb_bench_protocol.h"
-
-#ifndef CONFIG_ESB_PTX_PIPE
-#define CONFIG_ESB_PTX_PIPE 0
-#endif
-
 uint64_t send_time = 0, latency_time = 0;
-uint64_t interval = ESB_BENCH_TX_INTERVAL_US, last_time = 0; // Interval in microseconds for sending packets, last time for synchronization
+// uint64_t num_ptx = 2, polling_delay = 250;
+uint64_t interval = 500, last_time = 0; // Interval in microseconds for sending packets, last time for synchronization
 
 bool subtract_offset = false; // Flag to determine whether to subtract the offset from the send time
-bool pipe_0 = (CONFIG_ESB_PTX_PIPE == 0); // Which ESB pipe this foot transmits on, set by CONFIG_ESB_PTX_PIPE
-
-static uint16_t bench_seq; // Per-packet sequence number, lets the PRX cross-check gap-inferred loss
+bool pipe_0 = true; // Flag to determine whether to use pipe 0 or pipe 1 for sending packets
 bool latency_benchmarking = true;
 static bool data_flag = false;
 
@@ -144,7 +137,7 @@ void event_handler(struct esb_evt const *event)
 				// Set last_time to current time + received offset
 				uint64_t current_time = 0;
 				nrfx_grtc_syscounter_get(&current_time);
-				last_time = current_time + temp_offset;
+				last_time = current_time + interval - temp_offset;
 
 				// Turn on no-ACK, synchronization is complete
 				tx_payload.noack = true;
@@ -371,7 +364,7 @@ int main(void)
 
 	while (1) {
 		nrfx_grtc_syscounter_get(&current_time);
-		if ((current_time > last_time) && (current_time - last_time >= interval)) { // Loop every `interval` us based on an internal clock
+		if ((current_time > last_time) && (current_time - last_time >= interval && (current_time - last_time) % interval < interval / 4)) { // Loop every `interval` us based on an internal clock
 			ready = false;
 
 			tx_payload.noack = no_ack; // Set no-ACK based on whether synchronization is complete
@@ -407,38 +400,6 @@ int main(void)
 			// Button test: Set the first byte of the payload to the button values (0x00 or 0x01).
 			// tx_payload.data[0] = button_state;
 
-			/* Fill the benchmark payload. The sequence number lets the PRX
-			 * cross-check the loss it infers from receive gaps, and the
-			 * transmit timestamp gives the host a send-to-receive latency
-			 * once the constant offset between the two GRTC clocks is
-			 * removed. See shared/esb_bench_protocol.h for the layout.
-			 */
-			uint8_t contact = 0;
-			for (int i = 0; i < 4; i++) {
-				contact |= (uint8_t)(nrf_gpio_pin_read(pins[i]) != 0) << i;
-			}
-
-			uint8_t flags = 0;
-			if (no_ack) {
-				flags |= ESB_BENCH_FLAG_SYNCED;
-			}
-			if (data_flag) {
-				/* A contact edge landed inside this polling interval. */
-				flags |= ESB_BENCH_FLAG_EDGE;
-				data_flag = false;
-			}
-
-			tx_payload.data[ESB_BENCH_PL_SEQ_LO] = (uint8_t)(bench_seq & 0xFF);
-			tx_payload.data[ESB_BENCH_PL_SEQ_HI] = (uint8_t)(bench_seq >> 8);
-			tx_payload.data[ESB_BENCH_PL_TTX_0] = (uint8_t)(current_time & 0xFF);
-			tx_payload.data[ESB_BENCH_PL_TTX_1] = (uint8_t)((current_time >> 8) & 0xFF);
-			tx_payload.data[ESB_BENCH_PL_TTX_2] = (uint8_t)((current_time >> 16) & 0xFF);
-			tx_payload.data[ESB_BENCH_PL_TTX_3] = (uint8_t)((current_time >> 24) & 0xFF);
-			tx_payload.data[ESB_BENCH_PL_CONTACT] = contact;
-			tx_payload.data[ESB_BENCH_PL_FLAGS] = flags;
-			tx_payload.length = ESB_BENCH_PAYLOAD_LEN;
-			bench_seq++;
-
 			esb_flush_tx();
 			err = esb_write_payload(&tx_payload);
 
@@ -453,11 +414,11 @@ int main(void)
 			// }
 
 			// printf("Writing at time %llu us, last_time: %llu us, payload.data[0]: 0x%02x\n", current_time, last_time, tx_payload.data[0]);
-			// last_time += interval; // Increment last_time by the interval
-			// while (current_time - last_time > interval) {
-			// 	last_time += interval; // Increment last_time by the interval until it reaches the current time, accounts for weird radio delays
-			// }
-			last_time = current_time; // Set last_time to current time, accounts for weird radio delays
+			last_time += interval; // Increment last_time by the interval
+			while (current_time - last_time > interval) {
+				last_time += interval; // Increment last_time by the interval until it reaches the current time, accounts for weird radio delays
+			}
+			// last_time = current_time; // Set last_time to current time, accounts for weird radio delays
 		}
 		// k_sleep(K_USEC(500));
 	}
